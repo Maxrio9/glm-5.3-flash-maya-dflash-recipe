@@ -1,0 +1,26 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+
+This recipe repository accompanies a fork of Project Maya and documents
+single-system performance measurements for GLM-5.3-Flash with DFlash2
+speculative decoding. It does not redistribute model weights.
+
+1. Project Maya (Engine & Server)
+   - Upstream repository: https://github.com/mw00/project-maya
+   - Base release: v1.1.86 (commit 38f1b77f)
+   - Copyright (c) 2026 Peasant Smith and the Project Maya contributors
+   - Copyright (c) 2026 Niko1221 and the Strata contributors
+   - License: MIT (plus bundled component/model licenses in the upstream repo)
+
+2. GLM-5.3-Flash (Base Model)
+   - Model author: Z.ai (https://huggingface.co/zai-org/GLM-5.3-Flash)
+   - License: MIT
+
+3. GLM-5.3-Flash EXL3 Quantization (4.05 bpw)
+   - Quant author: turboderp
+   - Repository: https://huggingface.co/turboderp/GLM-5.3-Flash-exl3
+   - Branch / pinned revision: 4.05bpw (2a30229e67012798ba9f0cd832bb78abf4c363d5)
+
+4. GLM-5.3-Flash-DFlash2 Speculative Drafter (Q4_K_M GGUF)
+   - Drafter author: Anbeeld
+   - Repository: https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
+   - File: GLM-5.3-Flash-DFlash2-Q4_K_M.gguf (pinned revision f3569acb7f9cee95e66d24442d75536eb00ab842)

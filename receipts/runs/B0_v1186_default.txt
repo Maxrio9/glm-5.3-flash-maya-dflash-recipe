@@ -1,0 +1,12 @@
+SINGLE workload      decode tok/s    TTFT s    TTFC s
+code                      50.91      0.00      0.34
+prose                     59.00      0.00      0.33
+structured                21.94      0.00      0.41
+edit                      56.19      0.00      1.84
+PREFILL requested  prompt tokens  cold TTFT s  tok/s  cached TTFT s  cached tokens
+1024                     853         0.00 426503.41          0.00            852
+SWEEP concurrency  requests  agg tok/s  stream tok/s  TTFT p50 s  TTFT p95 s  errors  truncated
+1                         4      46.70         41.29        0.00        0.00       0          2
+recommended=1  saturation=1
+WARNING: 2 single-stream answers under 32 tokens: decode rate unreliable for them
+WARNING: decode varies > 30% between workloads; report per workload, never one number

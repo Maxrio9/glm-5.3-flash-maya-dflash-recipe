@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GLM-5.3-Flash + DFlash2 — Project Maya Lossless Speedup Preview</title>
+<style>
+@font-face {
+  font-family: "House Sans";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf");
+  font-weight: 100 900;
+  font-style: normal;
+}
+@font-face {
+  font-family: "House Sans";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaSans-Italic.ttf");
+  font-weight: 100 900;
+  font-style: italic;
+}
+@font-face {
+  font-family: "House Mono";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf");
+  font-weight: 400;
+}
+@font-face {
+  font-family: "House Mono";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf");
+  font-weight: 700;
+}
+
+:root {
+  --ground: #e9eae6;
+  --paper-hi: #f4f4f0;
+  --panel: #dcddd7;
+  --line: #b4b7b0;
+  --rule-strong: #23262b;
+  --ink: #23262b;
+  --dim: #52575f;
+  --brick: #a83a24;
+  --brick-soft: rgba(168, 58, 36, 0.12);
+  --teal: #1f6373;
+  --teal-soft: rgba(31, 99, 115, 0.12);
+  --green: #1f6852;
+  --green-soft: rgba(31, 104, 82, 0.10);
+  --grid: rgba(35, 38, 43, 0.065);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  width: 1280px;
+  height: 640px;
+  overflow: hidden;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: "House Sans", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.sheet {
+  position: relative;
+  width: 1280px;
+  height: 640px;
+  padding: 44px 52px 38px 52px;
+  display: grid;
+  grid-template-columns: 470px 1fr;
+  gap: 36px;
+  background-color: var(--ground);
+  background-image:
+    linear-gradient(to right, var(--grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid) 1px, transparent 1px),
+    linear-gradient(to right, rgba(35,38,43,0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(35,38,43,0.03) 1px, transparent 1px);
+  background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
+}
+
+.crop {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+}
+.crop.tl { top: 22px; left: 22px; border-top: 2px solid var(--ink); border-left: 2px solid var(--ink); }
+.crop.tr { top: 22px; right: 22px; border-top: 2px solid var(--ink); border-right: 2px solid var(--ink); }
+.crop.bl { bottom: 22px; left: 22px; border-bottom: 2px solid var(--ink); border-left: 2px solid var(--ink); }
+.crop.br { bottom: 22px; right: 22px; border-bottom: 2px solid var(--ink); border-right: 2px solid var(--ink); }
+
+/* Left column */
+.left {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 0;
+}
+
+.eyebrow {
+  font-family: "House Mono", monospace;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+  color: var(--brick);
+  margin-bottom: 14px;
+}
+
+h1 {
+  font-size: 54px;
+  line-height: 1.01;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  margin-bottom: 10px;
+}
+h1 .accent { color: var(--brick); }
+
+.subtitle-strong {
+  font-size: 27px;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  margin-bottom: 16px;
+}
+
+.blurb {
+  font-size: 17px;
+  line-height: 1.44;
+  color: var(--dim);
+}
+.blurb strong { color: var(--ink); font-weight: 700; }
+
+.stamp-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.stamp {
+  flex-shrink: 0;
+  border: 2.4px solid var(--green);
+  border-radius: 5px;
+  padding: 7px 14px;
+  text-align: center;
+  transform: rotate(-3deg);
+  background: var(--green-soft);
+  font-family: "House Mono", monospace;
+  color: var(--green);
+}
+.stamp-top {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.08;
+}
+.stamp-sub {
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  margin-top: 2px;
+}
+
+.stat-mini {
+  background: rgba(244, 244, 240, 0.9);
+  border: 1.5px solid #b4b7b0;
+  border-radius: 5px;
+  padding: 9px 14px;
+  flex: 1;
+}
+.stat-mini-label {
+  font-family: "House Mono", monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+  margin-bottom: 2px;
+}
+.stat-mini-val {
+  font-family: "House Mono", monospace;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.stat-mini-val span { color: var(--teal); }
+
+.hw-badge {
+  border-top: 1.5px solid #23262b;
+  padding-top: 12px;
+  font-family: "House Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.hw-badge strong { color: var(--ink); }
+
+/* Right column card */
+.chart-card {
+  background: rgba(244, 244, 240, 0.92);
+  border: 1.5px solid #a8aba3;
+  border-radius: 7px;
+  padding: 22px 26px 18px 26px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 12px;
+  border-bottom: 1.5px solid #23262b;
+}
+
+.card-title {
+  font-family: "House Mono", monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.legend {
+  display: flex;
+  gap: 16px;
+  font-family: "House Mono", monospace;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.leg-sw {
+  width: 13px;
+  height: 13px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.sw-start {
+  background: repeating-linear-gradient(
+    -45deg,
+    #cfd2cb,
+    #cfd2cb 3px,
+    #f1f1ed 3px,
+    #f1f1ed 6px
+  );
+  border: 1.2px solid #8a8e87;
+}
+.sw-brick { background: var(--brick); }
+.sw-teal { background: var(--teal); }
+
+.bars-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 12px;
+  border-top: 1px dashed #c4c6bf;
+  font-family: "House Mono", monospace;
+  font-size: 11.2px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.foot-hi {
+  color: var(--brick);
+  font-weight: 700;
+}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="crop tl"></div>
+  <div class="crop tr"></div>
+  <div class="crop bl"></div>
+  <div class="crop br"></div>
+
+  <!-- LEFT COLUMN -->
+  <div class="left">
+    <div>
+      <div class="eyebrow">GLM-5.3-FLASH · EXL3 4.05 BPW + DFLASH2 · MAYA FORK</div>
+      <h1><span class="accent">2.24× faster</span><br>local code.</h1>
+      <div class="subtitle-strong">Same model. Zero quality loss.</div>
+      <p class="blurb">
+        Out of the box, <strong>prose beat code</strong> (59.0 vs 50.9 tok/s). Twelve lossless commits eliminated GPU scratch clashes, duplicate PCIe fetches, and per-token CPU thrash.
+      </p>
+    </div>
+
+    <div class="stamp-row">
+      <div class="stamp">
+        <div class="stamp-top">100% LOSSLESS</div>
+        <div class="stamp-sub">SAME 4.05 BPW + DFLASH2</div>
+      </div>
+      <div class="stat-mini">
+        <div class="stat-mini-label">Single-System Receipt</div>
+        <div class="stat-mini-val">Tag: <span>glm53-dflash-opt-v1</span></div>
+      </div>
+    </div>
+
+    <div class="hw-badge">
+      <strong>Tested rig:</strong> RTX PRO 6000 Blackwell 96 GB @ 600 W<br>
+      + Xeon w7-3465X (28c) · 128 GB DDR5 · CUDA 13.1 · 256K ctx
+    </div>
+  </div>
+
+  <!-- RIGHT COLUMN CHART -->
+  <div class="chart-card">
+    <div class="card-top">
+      <span class="card-title">Generation Speed (tok/s) · Before → After</span>
+      <div class="legend">
+        <span class="leg-item"><span class="leg-sw sw-start"></span>Start</span>
+        <span class="leg-item"><span class="leg-sw sw-brick"></span>Code #1</span>
+        <span class="leg-item"><span class="leg-sw sw-teal"></span>Other</span>
+      </div>
+    </div>
+
+    <!-- SVG scale: track x=122 to x=492 => 370px = 125 tok/s => 2.96 px/tok/s -->
+    <svg class="bars-svg" viewBox="0 0 648 394" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <pattern id="hatch-h" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+          <rect width="8" height="8" fill="#ecece8"/>
+          <line x1="0" y1="0" x2="0" y2="8" stroke="#b9bcb5" stroke-width="3.2"/>
+        </pattern>
+      </defs>
+
+      <!-- Grid vertical rules: 0=122, 25=196, 50=270, 75=344, 100=418, 125=492 -->
+      <g stroke="#dadcd5" stroke-width="1" stroke-dasharray="3 4">
+        <line x1="196" y1="36" x2="196" y2="352"/>
+        <line x1="270" y1="36" x2="270" y2="352"/>
+        <line x1="344" y1="36" x2="344" y2="352"/>
+        <line x1="418" y1="36" x2="418" y2="352"/>
+        <line x1="492" y1="36" x2="492" y2="352"/>
+      </g>
+
+      <!-- Reference dashed line: Old #1 = Prose 59.0 => x = 122 + 59.0*2.96 = 296.64 -->
+      <line x1="296.6" y1="34" x2="296.6" y2="352" stroke="#6d6960" stroke-width="1.5" stroke-dasharray="5 4"/>
+      <rect x="234" y="6" width="126" height="22" rx="3" fill="#f4f4f0" stroke="#8c887e" stroke-width="1.1"/>
+      <text x="297" y="21" font-family="House Mono, monospace" font-size="10.5" font-weight="700" fill="#5b574f" text-anchor="middle">OLD #1: 59.0</text>
+
+      <!-- ROW 1: CODE (y=52, h=48): Start 50.9 (w=150.7 -> 272.7), Opt 114.0 (w=337.4 -> 459.4) -->
+      <g>
+        <text x="8" y="72" font-family="House Sans, sans-serif" font-size="20" font-weight="800" fill="#23262b">Code</text>
+        <!-- Jaunty Crown beside Code -->
+        <g transform="translate(62, 54) rotate(8 12 10)">
+          <path d="M 3 17 L 1 5 L 8.5 11 L 13 2 L 17.5 11 L 25 5 L 23 17 Z" fill="#a83a24" stroke="#23262b" stroke-width="1.5" stroke-linejoin="round"/>
+          <rect x="3" y="17" width="20" height="3.2" rx="1" fill="#d97736" stroke="#23262b" stroke-width="1.1"/>
+        </g>
+        <text x="8" y="92" font-family="House Mono, monospace" font-size="11.5" font-weight="700" fill="#a83a24">126.0 pure</text>
+
+        <!-- Full track -->
+        <rect x="122" y="50" width="370" height="48" rx="4" fill="#ecece8"/>
+        <!-- Start hatched -->
+        <rect x="122" y="50" width="150.7" height="48" fill="url(#hatch-h)" stroke="#8b8e87" stroke-width="1.3"/>
+        <!-- Gain brick-red -->
+        <rect x="272.7" y="50" width="186.7" height="48" rx="4" fill="#a83a24"/>
+        <rect x="272.7" y="50" width="8" height="48" fill="#a83a24"/>
+        <line x1="272.7" y1="50" x2="272.7" y2="98" stroke="#23262b" stroke-width="2.2"/>
+
+        <text x="197" y="79" font-family="House Mono, monospace" font-size="13.5" font-weight="700" fill="#52575f" text-anchor="middle" style="paint-order: stroke; stroke: rgba(244,244,240,0.92); stroke-width: 5px; stroke-linejoin: round;">50.9</text>
+        <text x="366" y="79" font-family="House Mono, monospace" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">+63.1 (+124%)</text>
+
+        <!-- Right labels -->
+        <text x="510" y="81" font-family="House Mono, monospace" font-size="24" font-weight="700" fill="#a83a24">114.0</text>
+        <rect x="590" y="60" width="54" height="25" rx="4" fill="#a83a24"/>
+        <text x="617" y="77" font-family="House Mono, monospace" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">2.24×</text>
+      </g>
+
+      <!-- ROW 2: EDIT (y=130, h=48): Start 56.2 (w=166.4 -> 288.4), Opt 103.2 (w=305.5 -> 427.5) -->
+      <g>
+        <text x="8" y="150" font-family="House Sans, sans-serif" font-size="20" font-weight="800" fill="#23262b">Edit</text>
+        <text x="8" y="170" font-family="House Mono, monospace" font-size="11" fill="#52575f">185.8 warm*</text>
+
+        <rect x="122" y="128" width="370" height="48" rx="4" fill="#ecece8"/>
+        <rect x="122" y="128" width="166.4" height="48" fill="url(#hatch-h)" stroke="#8b8e87" stroke-width="1.3"/>
+        <rect x="288.4" y="128" width="139.1" height="48" rx="4" fill="#1f6373"/>
+        <rect x="288.4" y="128" width="8" height="48" fill="#1f6373"/>
+        <line x1="288.4" y1="128" x2="288.4" y2="176" stroke="#23262b" stroke-width="2.2"/>
+
+        <text x="205" y="157" font-family="House Mono, monospace" font-size="13.5" font-weight="700" fill="#52575f" text-anchor="middle" style="paint-order: stroke; stroke: rgba(244,244,240,0.92); stroke-width: 5px; stroke-linejoin: round;">56.2</text>
+        <text x="358" y="157" font-family="House Mono, monospace" font-size="13.5" font-weight="700" fill="#ffffff" text-anchor="middle">+47.0</text>
+
+        <text x="510" y="159" font-family="House Mono, monospace" font-size="23" font-weight="700" fill="#1f6373">103.2</text>
+        <rect x="590" y="138" width="54" height="25" rx="4" fill="rgba(31,99,115,0.14)" stroke="#1f6373" stroke-width="1.2"/>
+        <text x="617" y="155" font-family="House Mono, monospace" font-size="13" font-weight="700" fill="#1f6373" text-anchor="middle">1.84×</text>
+      </g>
+
+      <!-- ROW 3: PROSE (y=208, h=48): Start 59.0 (w=174.6 -> 296.6), Opt 84.1 (w=248.9 -> 370.9) -->
+      <g>
+        <text x="8" y="228" font-family="House Sans, sans-serif" font-size="20" font-weight="800" fill="#23262b">Prose</text>
+        <text x="8" y="248" font-family="House Mono, monospace" font-size="11" fill="#6b6860">was #1 before</text>
+
+        <rect x="122" y="206" width="370" height="48" rx="4" fill="#ecece8"/>
+        <rect x="122" y="206" width="174.6" height="48" fill="url(#hatch-h)" stroke="#8b8e87" stroke-width="1.3"/>
+        <rect x="296.6" y="206" width="74.3" height="48" rx="4" fill="#1f6373"/>
+        <rect x="296.6" y="206" width="8" height="48" fill="#1f6373"/>
+        <line x1="296.6" y1="206" x2="296.6" y2="254" stroke="#23262b" stroke-width="2.2"/>
+
+        <text x="209" y="235" font-family="House Mono, monospace" font-size="13.5" font-weight="700" fill="#52575f" text-anchor="middle" style="paint-order: stroke; stroke: rgba(244,244,240,0.92); stroke-width: 5px; stroke-linejoin: round;">59.0</text>
+        <text x="333.5" y="235" font-family="House Mono, monospace" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="middle">+25.1</text>
+
+        <text x="518" y="237" font-family="House Mono, monospace" font-size="23" font-weight="700" fill="#1f6373">84.1</text>
+        <rect x="590" y="216" width="54" height="25" rx="4" fill="rgba(31,99,115,0.14)" stroke="#1f6373" stroke-width="1.2"/>
+        <text x="617" y="233" font-family="House Mono, monospace" font-size="13" font-weight="700" fill="#1f6373" text-anchor="middle">1.43×</text>
+      </g>
+
+      <!-- ROW 4: STRUCTURED (y=286, h=48): Start 21.9 (w=64.8 -> 186.8), Opt 44.6 (w=132.0 -> 254.0) -->
+      <g>
+        <text x="8" y="306" font-family="House Sans, sans-serif" font-size="19.5" font-weight="800" fill="#23262b">Structured</text>
+        <text x="8" y="326" font-family="House Mono, monospace" font-size="11" fill="#52575f">rep2 51.3</text>
+
+        <rect x="122" y="284" width="370" height="48" rx="4" fill="#ecece8"/>
+        <rect x="122" y="284" width="64.8" height="48" fill="url(#hatch-h)" stroke="#8b8e87" stroke-width="1.3"/>
+        <rect x="186.8" y="284" width="67.2" height="48" rx="4" fill="#1f6373"/>
+        <rect x="186.8" y="284" width="8" height="48" fill="#1f6373"/>
+        <line x1="186.8" y1="284" x2="186.8" y2="332" stroke="#23262b" stroke-width="2.2"/>
+
+        <text x="154.5" y="313" font-family="House Mono, monospace" font-size="12.5" font-weight="700" fill="#52575f" text-anchor="middle" style="paint-order: stroke; stroke: rgba(244,244,240,0.92); stroke-width: 5px; stroke-linejoin: round;">21.9</text>
+        <text x="220.5" y="313" font-family="House Mono, monospace" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="middle">+22.7</text>
+
+        <text x="518" y="315" font-family="House Mono, monospace" font-size="23" font-weight="700" fill="#1f6373">44.6</text>
+        <rect x="590" y="294" width="54" height="25" rx="4" fill="rgba(31,99,115,0.14)" stroke="#1f6373" stroke-width="1.2"/>
+        <text x="617" y="311" font-family="House Mono, monospace" font-size="13" font-weight="700" fill="#1f6373" text-anchor="middle">2.03×</text>
+      </g>
+
+      <!-- Baseline axis line & ticks -->
+      <line x1="122" y1="352" x2="492" y2="352" stroke="#23262b" stroke-width="2"/>
+      <g font-family="House Mono, monospace" font-size="11.5" fill="#6b7078" text-anchor="middle">
+        <text x="122" y="372">0</text>
+        <text x="196" y="372">25</text>
+        <text x="270" y="372">50</text>
+        <text x="344" y="372">75</text>
+        <text x="418" y="372">100</text>
+        <text x="492" y="372">125 tok/s</text>
+      </g>
+    </svg>
+
+    <div class="card-foot">
+      <span class="foot-hi">Warm Edit: 185.8 tok/s pure decode</span>
+      <span>*edit probe incl. 1.7s prefill · greedy · thinking off</span>
+    </div>
+  </div>
+</div>
+</body>
+</html>

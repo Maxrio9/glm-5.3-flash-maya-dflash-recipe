@@ -1,0 +1,259 @@
+From 097e93ba75da84ffb27be4e745d26d8142d255ce Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Mon, 30 Nov 2026 13:40:29 +0000
+Subject: [PATCH 06/12] hc: H12a batched route-first + scratch expert dedup +
+ moe_fetch_win (MAYA_GLM_WIN_FETCH_BATCH)
+
+---
+ include/maya/kernels/glm_fast.hpp |  6 ++-
+ src/core/glm_window.cu            | 73 +++++++++++++++++++++++--------
+ src/kernels/cuda/glm_fast.cu      | 68 ++++++++++++++++++++++++++--
+ 3 files changed, 124 insertions(+), 23 deletions(-)
+
+diff --git a/include/maya/kernels/glm_fast.hpp b/include/maya/kernels/glm_fast.hpp
+index 40c7923c..8e203e49 100644
+--- a/include/maya/kernels/glm_fast.hpp
++++ b/include/maya/kernels/glm_fast.hpp
+@@ -438,7 +438,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
+                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
+                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
+                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
+-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
++               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp,
++               int* scr_eid = nullptr);
+ /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
+ /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
+ /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
+@@ -488,6 +489,9 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
+ void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
+ /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
+ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
++/// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
++void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
++                   size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
+ /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
+ /// disk miss and nothing to fetch costs one near-empty launch instead of two.
+ void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);
+diff --git a/src/core/glm_window.cu b/src/core/glm_window.cu
+index a6bec6d6..20f8d514 100644
+--- a/src/core/glm_window.cu
++++ b/src/core/glm_window.cu
+@@ -282,7 +282,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
+                         // the batched MoE
+                         2 * al(T * 8 * 8) + 2 * al(T * 8 * f4) + al(T * E * f4) + al(T * f4) +
+                         al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
+-                        al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(64) + al(T * 64) +
++                        al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(256) + al(T * 64) +
+                         al(T * ((4 * E / 512) * 26 + 64) * f4) + al(T * 64) +   // each token's hc partials and counter
+                         (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0);
+     if (cudaMalloc(&W.arena, need) != cudaSuccess) {
+@@ -341,7 +341,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
+     W.grp_start = (int*) take_b(at, (T * 8 + 1) * f4);
+     W.grp_ent = (int*) take_b(at, (T * 8 + 1) * f4);
+     W.n_groups = (int*) take_b(at, (T * 8 + 1) * f4);
+-    W.scr = (unsigned int*) take_b(at, 64);
++    W.scr = (unsigned int*) take_b(at, 256);
+     W.cpu_seq_w = (unsigned int*) take_b(at, T * 64);
+     W.hc_part_n = (4 * E / 512) * 26 + 64;   // (as the token path's F->part)
+     W.hc_part = take_f(at, T * W.hc_part_n);
+@@ -788,24 +788,59 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
+         if (part != 2) {
+         if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
+         else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
+-        for (int t = t0; t < t0 + T; ++t) {
+-            const gf::MoeDev mt = tok_dev(t);
+-            gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
+-                          g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
+-                          W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
+-                          nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
+-                          scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+-                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
+-            ++F->expected;
+-            // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+-            const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+-            if (!F->all_resident && !(F->ram_resident && win_all_cpu_now)) {
+-                gf::moe_wait(mt, E, s);
+-                gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
++        static const bool fetch_batch_env = [] {
++            const char* v = getenv("MAYA_GLM_WIN_FETCH_BATCH");
++            return v != nullptr && std::atoi(v) != 0;
++        }();
++        static const int scr_dedup_env = [] {
++            const char* v = getenv("MAYA_GLM_WIN_SCR_DEDUP");
++            return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
++        }();
++        const bool batch_fetch = fetch_batch_env && F->ram_resident;
++        const bool scr_dedup = scr_dedup_env >= 0 ? (scr_dedup_env == 1) : batch_fetch;
++        int* const scr_eid = scr_dedup ? (int*) (W.scr + 16) : nullptr;
++        const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
++        if (batch_fetch) {
++            static bool said_fb = false;
++            if (!said_fb) {
++                said_fb = true;
++                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (scr_dedup=%d)\n", scr_dedup ? 1 : 0);
++            }
++            for (int t = t0; t < t0 + T; ++t) {
++                const gf::MoeDev mt = tok_dev(t);
++                gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
++                              g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
++                              W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
++                              nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
++                              scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
++                              g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp, scr_eid);
++                ++F->expected;
++                if (W.uid != nullptr)
++                    cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
++                                    cudaMemcpyDeviceToDevice, s);
++            }
++            if (!F->all_resident && !win_all_cpu_now) {
++                gf::moe_fetch_win(W.mfetch + 8 * t0, W.mplan_ptr + 8 * t0, T * 8, Ly.blob, s);
++            }
++        } else {
++            for (int t = t0; t < t0 + T; ++t) {
++                const gf::MoeDev mt = tok_dev(t);
++                gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
++                              g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
++                              W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
++                              nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
++                              scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
++                              g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp, scr_eid);
++                ++F->expected;
++                // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
++                if (!F->all_resident && !(F->ram_resident && win_all_cpu_now)) {
++                    gf::moe_wait(mt, E, s);
++                    gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
++                }
++                if (W.uid != nullptr)
++                    cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
++                                    cudaMemcpyDeviceToDevice, s);
+             }
+-            if (W.uid != nullptr)
+-                cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
+-                                cudaMemcpyDeviceToDevice, s);
+         }
+         if (prof_b) W.mark("moe_routes", s);
+         }
+diff --git a/src/kernels/cuda/glm_fast.cu b/src/kernels/cuda/glm_fast.cu
+index 28cfaacb..8be4074a 100644
+--- a/src/kernels/cuda/glm_fast.cu
++++ b/src/kernels/cuda/glm_fast.cu
+@@ -4156,6 +4156,7 @@ struct RouteArgs {
+                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
+     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
+     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
++    int* scr_eid = nullptr;             // optional [16]: expert id in each active scratch slot for window dedup
+ };
+ 
+ // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
+@@ -4298,7 +4299,21 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
+     if (tid < a.k && tid < 8) {
+         const int e = s_ids[tid];
+         const size_t key = (size_t) a.layer * E + (size_t) (e >= 0 && e < E ? e : 0);
+-        s_tab[tid] = a.d.tab[key];
++        unsigned long long tab_p = a.d.tab[key];
++        if (tab_p == 0ull && a.scr_used != nullptr && a.scr_eid != nullptr) {
++            const unsigned int u = *a.scr_used;
++            const unsigned int own = (u >> 16) & 0xFFFFu;
++            const unsigned int active = own ? (u & own) : (u & 0xFFFFu);
++            if (active != 0u) {
++                for (int j = 0; j < 16; ++j) {
++                    if (((active >> j) & 1u) && a.scr_eid[j] == e) {
++                        tab_p = a.d.scratch[j];
++                        break;
++                    }
++                }
++            }
++        }
++        s_tab[tid] = tab_p;
+         s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
+     }
+     __syncthreads();
+@@ -4510,6 +4525,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
+                         while (j < 16 && ((u >> j) & 1u)) ++j;
+                         if (j < 16) {
+                             *a.scr_used = u | (1u << j);
++                            if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
+                             ptr = a.d.scratch[j];
+                         } else {
+                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
+@@ -4872,6 +4888,36 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t
+     }
+ }
+ 
++__global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
++                                                            const unsigned long long* plan_ptr,
++                                                            int n_ent, size_t n16) {
++    __shared__ unsigned long long s_src[64], s_dst[64];
++    __shared__ int s_nf;
++    if (threadIdx.x == 0) {
++        int nf = 0;
++        const int lim = n_ent < 64 ? n_ent : 64;
++        for (int i = 0; i < lim; ++i) {
++            const unsigned long long src = fetch_src[i];
++            if (src != 0ull) {
++                s_src[nf] = src;
++                s_dst[nf] = plan_ptr[i];
++                ++nf;
++            }
++        }
++        s_nf = nf;
++    }
++    __syncthreads();
++    const int nf = s_nf;
++    if (nf == 0) return;
++    const size_t stride = (size_t) gridDim.x * blockDim.x;
++    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
++    for (int idx = 0; idx < nf; ++idx) {
++        const uint4* s = (const uint4*) s_src[idx];
++        uint4* t = (uint4*) s_dst[idx];
++        for (size_t j = start; j < n16; j += stride) t[j] = s[j];
++    }
++}
++
+ // moe_wait + moe_fetch in one launch (MAYA_GLM_SKIP_EMPTY, the batched rows): block 0 waits for the host's answer to
+ // the route's disk misses (when it had any) and applies it as moe_wait does, then hands the misses' sources to the
+ // other blocks through fetch_src and a reset wait_seq (device memory: they spin on L2, not on the host over PCIe); every
+@@ -7266,7 +7312,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
+                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
+                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
+                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
+-               int win_rows, bool resident_ok, int norm_mode) {
++               int win_rows, bool resident_ok, int norm_mode, int* scr_eid) {
+     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
+         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
+         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+@@ -7289,7 +7335,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
+     }();
+     a.affinity = affinity;
+     a.norm_mode = norm_mode;   // glm-dsa B5.1
+-    a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
++    a.rand_seed = glmd::random_routing_seed();
++    a.scr_eid = scr_eid;   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
+     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
+     static const float res_w = [] {
+         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");
+@@ -7434,6 +7481,21 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
+     launch_check("moe_fetch");
+ }
+ 
++void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
++                   size_t blob_bytes, cudaStream_t s, int max_blocks) {
++    if (blob_bytes == 0 || n_ent <= 0) return;
++    static int sms = 0;
++    if (sms == 0) {
++        int dev = 0;
++        cudaGetDevice(&dev);
++        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++        if (sms <= 0) sms = 80;
++    }
++    const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
++    moe_fetch_win_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, (blob_bytes + 15) / 16);
++    launch_check("moe_fetch_win");
++}
++
+ void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {
+     static int sms = 0;
+     if (sms == 0) {
+-- 
+2.56.1
+
