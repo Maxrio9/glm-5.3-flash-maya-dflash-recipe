@@ -1,7 +1,7 @@
 From 32b0347ba05eda6b082338b3472da85f2c5dc3ea Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 12:23:28 +0000
-Subject: [PATCH 05/12] hc: H7 fused multi-token KDA prep + register-resident
+Subject: [PATCH 05/39] hc: H7 fused multi-token KDA prep + register-resident
  recurrence (MAYA_GLM_WIN_KDA_FUSED)
 
 ---

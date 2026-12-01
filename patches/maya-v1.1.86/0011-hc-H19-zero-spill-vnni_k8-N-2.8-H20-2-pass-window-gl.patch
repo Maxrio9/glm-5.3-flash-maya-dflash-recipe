@@ -1,7 +1,7 @@
 From 2734ef78bc24cbf49c4431e545708ca55fcea375 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 15:41:40 +0000
-Subject: [PATCH 11/12] hc: H19 zero-spill vnni_k8 (N=2..8) + H20 2-pass
+Subject: [PATCH 11/39] hc: H19 zero-spill vnni_k8 (N=2..8) + H20 2-pass
  window-global router (MAYA_GLM_WIN_ROUTE_GLOBAL)
 
 ---

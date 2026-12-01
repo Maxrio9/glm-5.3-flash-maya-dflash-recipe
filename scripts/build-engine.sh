@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Clone and build the pinned Project Maya fork (tag: glm53-dflash-opt-v1, commit 96d04e27).
+# Clone and build the pinned Project Maya fork (tag: glm53-dflash-opt-v2, commit c3cd5983).
 # Tested on Linux with NVIDIA CUDA 13.1 and RTX PRO 6000 Blackwell (sm_120).
 
 REPO_URL="https://github.com/Maxrio9/project-maya.git"
-PINNED_REF="glm53-dflash-opt-v1"
-PINNED_COMMIT="96d04e27381fb1c8c2f7e3b24c01a0a4f9b9ea96"
+PINNED_REF="glm53-dflash-opt-v2"
+PINNED_COMMIT="c3cd598384ed9f8056a6bcbf6f47e8b10f909128"
 
 TARGET_DIR="./project-maya"
 CUDA_ARCH="native"

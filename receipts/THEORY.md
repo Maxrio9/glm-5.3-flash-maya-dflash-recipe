@@ -1,6 +1,6 @@
 # Theoretical Ceilings — GLM-5.3-Flash EXL3 4.05 bpw + DFlash2 (Reference Workstation)
 
-> **Historical note:** Computed at baseline (`R2_allcpu_pin1`, `v1.1.81`) *before* the `H2..H23` hill-climb. Removing 2-pass staggered windows (`MAYA_GLM_WIN_STAGGER=0`), unlocking single-socket CPU window merging, and adding the 2-pass global router surpassed the initial staggered `90–100 tok/s` practical estimate, reaching `113.4–114.0 tok/s` on `code` (`126.0` pure decode).
+> **Historical note:** Computed at baseline (`R2_allcpu_pin1`, `v1.1.81`) *before* the `H2..H59b` hill-climb. Removing 2-pass staggered windows (`MAYA_GLM_WIN_STAGGER=0`), unlocking single-socket CPU window merging, adding the 2-pass global router, rewriting `vnni_k8` + lockless `Workers` ring, and capturing DFlash2 in 3 CUDA graph segments surpassed both the staggered `90–100 tok/s` estimate (`v1`: `113.4–114.0 tok/s`) and pushed `v2` (`c3cd5983`) to `130.51 tok/s` on `code` (`145.4` pure decode, `204.4` warm `edit`).
 
 ## Hardware (Measured on Reference Machine)
 - **GPU:** NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB GDDR7, `sm_120`, 600 W)

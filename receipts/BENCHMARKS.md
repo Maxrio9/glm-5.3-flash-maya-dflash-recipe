@@ -1,6 +1,6 @@
-# Benchmark Receipts & Hill-Climb Ledger
+# Benchmark Receipts & Hill-Climb Ledger (`v1` & `v2`)
 
-All measurements in this repository come from **one specific Linux workstation** running [`Maxrio9/project-maya` at tag `glm53-dflash-opt-v1`](https://github.com/Maxrio9/project-maya/tree/glm53-dflash-opt-v1) (`96d04e27381fb1c8c2f7e3b24c01a0a4f9b9ea96`) on top of upstream [`mw00/project-maya` `v1.1.86`](https://github.com/mw00/project-maya/commit/38f1b77f).
+All measurements in this repository come from **one specific Linux workstation** running [`Maxrio9/project-maya` at release `glm53-dflash-opt-v2`](https://github.com/Maxrio9/project-maya/releases/tag/glm53-dflash-opt-v2) (`c3cd598384ed9f8056a6bcbf6f47e8b10f909128`), building atop [`glm53-dflash-opt-v1`](https://github.com/Maxrio9/project-maya/tree/glm53-dflash-opt-v1) (`96d04e27`) and upstream [`mw00/project-maya` `v1.1.86`](https://github.com/mw00/project-maya/commit/38f1b77f).
 
 > **Portability notice:** Results on different GPUs, PCIe topologies, system RAM sizes/speeds, CPU ISAs, Windows, or ROCm will differ and have not been measured here.
 
@@ -17,27 +17,27 @@ All measurements in this repository come from **one specific Linux workstation**
 
 ---
 
-## Clean Release 256K Verification (`glm53-dflash-opt-v1`)
+## Clean Release 256K Verification (`v2` — `H59_rel_256k`)
 
-Built cleanly from GitHub at commit `96d04e27` into `/data/engines/maya-release-v1` with `-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DMAYA_BUILD_TESTS=OFF`, configured with `--max-context 262144 --kv-streaming on --parallel 1`:
+Built cleanly from GitHub (`glm53-dflash-opt-v2`, commit `c3cd5983`) into `/data/engines/maya-release-v2` with `-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DMAYA_BUILD_TESTS=OFF`, configured with `--max-context 262144 --kv-streaming on --parallel 1`:
 
-- **Memory placement (`H23_rel_256k`):**
+- **Memory placement (`H59_rel_256k`):**
   - Dense weights in VRAM: `6.22 GB`
-  - `state/KV (262144 ctx)`: `0.76 GB` VRAM (only `+0.31 GB` vs `0.45 GB` at 32K)
+  - `state/KV (262144 ctx)`: `0.76 GB` VRAM (`+0.31 GB` vs `0.45 GB` at 32K)
   - VRAM resident expert pool: `85.00 GB` (`7,232` slots across layers `0..44`)
   - Pinned host RAM tier: `75.13 GB` (`6,392` slots — `RAM-resident verified: all 12096 experts are in VRAM or pinned RAM`)
-  - DFlash2 drafter on GPU: `717 MB` (`block=8`, context ring `window=2048`)
-- **KV-streaming needle check beyond the 32,768-token VRAM ring ([`runs/H23_rel_256k_needle45k.json`](runs/H23_rel_256k_needle45k.json)):**
-  - Prompt length: `73,844` tokens (read in `24.3 s`, `~3,039 tok/s` average; `3,119–3,201 tok/s` per 16K prefill chunk)
-  - Needle planted at line `420 / 2,800` (~15% depth, ~62.8K tokens before the question — evicted from the 32,768-token VRAM KV window into streamed RAM KV)
-  - Engine telemetry: `glm kv: KV streaming: 78.09% of 73326 block reads hit VRAM, 33.3 MiB read from RAM`
-  - Result: exact recall (`"COBALT-FERN-8492"`) in `24.6 s` total end-to-end (`exact_match: true`, `7 of 9 drafts accepted`)
+  - Free VRAM headroom with DFlash2 loaded: `548 MiB` (`700 MiB` reserve target)
+- **KV-streaming needle check beyond the 32,768-token VRAM ring ([`runs/H59_rel_256k_needle45k.json`](runs/H59_rel_256k_needle45k.json)):**
+  - Prompt length: `73,844` tokens (`10` completion tokens in `24.54 s` total end-to-end)
+  - Needle planted at line `420 / 2,800` (~15% depth — evicted from the 32,768-token VRAM KV window into streamed RAM KV)
+  - Engine telemetry: `glm kv: KV streaming: 78.16% of 73326 block reads hit VRAM, 33.2 MiB read from RAM`
+  - Result: exact recall (`"COBALT-FERN-8492"`, `exact_match: true`, `7 of 9 drafts accepted`)
 
 ---
 
 ## Progression Summary (`speed_probe.py`, `tok/s`)
 
-Raw receipt files for key checkpoints live in [`runs/`](runs/). Note that `edit` probe decode includes ~1.7 s of 1,141-token prompt prefill because Maya streams an initial role chunk at `t=0`; pure engine decode rates logged by Maya after prefill are called out separately below.
+Raw receipt files for key checkpoints live in [`runs/`](runs/). Note that `edit` probe decode includes ~1.71 s of prompt prefill because Maya streams an initial role chunk at `t=0`; pure engine decode rates logged by Maya after prefill are listed separately below.
 
 | Checkpoint | Notes | Context | Code | Prose | Structured | Edit | Agg / Stream (c=1) |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -53,16 +53,22 @@ Raw receipt files for key checkpoints live in [`runs/`](runs/). Note that `edit`
 | `H15a_routefused_prom2` | Fused multi-token `moe_route_win` GPU kernel | 32K | 97.75 | 80.84 | 35.17 | 95.98 | 82.82 / 72.17 |
 | `H18a_cpumerge` ([log](runs/H18a_cpumerge.txt)) | 1-socket `win_cpu_merged` window CPU dedup | 32K | 108.35 | 83.98 | 36.13 | 101.01 | 85.75 / 74.43 |
 | `H20a_global_cap2_promonly` ([log](runs/H20a_global_cap2_promonly.txt)) | Zero-spill `vnni_k8` + 2-pass global router (`PROMO_ONLY=1`) | 32K | 113.49 | 82.47 | 38.73 | 103.18 | 89.47 / 77.84 |
-| `H22a_smt52` ([log](runs/H22a_smt52.txt)) | Champion pre-H23: `MAYA_GLM_CPU_LANE=52` (SMT2) | 32K | **113.95** | **84.13** | 44.57 | **103.16** | **92.71 / 82.11** |
-| `H23a_sm120_6blk_4k` ([log](runs/H23a_sm120_6blk_4k.txt)) | **Pinned HEAD (`96d04e27`)** w/ `sm_120` 6-blk EXL3 | 32K | 113.40 | 82.15 | **46.09** | 103.10 | 88.59 / 78.26 |
-| `H23_rel_256k` ([log](runs/H23_rel_256k.txt)) | **Pinned HEAD (`96d04e27`) clean build @ 256K** | **256K** | **111.64** | **82.80** | **45.47** | **100.62** | **88.71 / 78.58** |
+| `H22a_smt52` ([log](runs/H22a_smt52.txt)) | `v1` peak 32K: `MAYA_GLM_CPU_LANE=52` (SMT2) | 32K | 113.95 | 84.13 | 44.57 | 103.16 | 92.71 / 82.11 |
+| `H23a_sm120_6blk_4k` ([log](runs/H23a_sm120_6blk_4k.txt)) | Pinned `v1` (`96d04e27`) w/ `sm_120` 6-blk EXL3 | 32K | 113.40 | 82.15 | 46.09 | 103.10 | 88.59 / 78.26 |
+| `H23_rel_256k` ([log](runs/H23_rel_256k.txt)) | Pinned `v1` (`96d04e27`) clean build @ 256K | 256K | 111.64 | 82.80 | 45.47 | 100.62 | 88.71 / 78.58 |
+| `H26_ctrl` ([log](runs/H26_ctrl.txt)) | PR batch `#1422`–`#1427` cutoff & `8/8` parity ref | 32K | 113.92 | 83.49 | 45.26 | 103.49 | 89.49 / 78.84 |
+| `H59a_vnnik8` ([log](runs/H59a_vnnik8.txt)) | `vpshrdd+vpshufb` `vnni_k8` + `X3Rows` stride pad (`6ef44dfd`) | 32K | 129.29 | 92.89 | 48.18 | **113.50** | 100.14 / 87.85 |
+| **`H59b_x3gpu`** ([log](runs/H59b_x3gpu.txt)) | **Pinned `v2` (`c3cd5983`) — `win_gu` grid & vector IO** | **32K** | **130.51** | **92.59** | **48.63** | **112.71** | **101.52 / 89.72** |
+| **`H59_rel_256k`** ([log](runs/H59_rel_256k.txt)) | **Pinned `v2` (`c3cd5983`) clean build @ 256K** | **256K** | **126.74** | **91.91** | **49.05** | **110.00** | **98.38 / 86.81** |
+
+*(Peak single-workload qualified `v2` checkpoints also include `prose 93.03` on `H57b_wring`, `structured 49.38` on `H55b_fusecomb`, and `sweep 101.77 / 89.96` on `H56b_dflash_prof` — all `8/8` bit-identical vs `H26_ctrl`.)*
 
 ### Pure Engine Decode (Excluding HTTP / Prefill)
-Logged directly by the Maya engine (`glm stat: decode ... | [maya] done: ...`) across the 512-token and multi-hundred-token `speed_probe.py` completions:
-- **`H20a` (32K):** `code` rep1 `126.0 tok/s`, warm `edit` rep2 `185.8 tok/s`, `prose` rep2 `96.8 tok/s`
-- **`H22a` (32K):** `code` rep1 `123.6 tok/s` (`117.3` rep2), warm `edit` rep2 `180.8 tok/s` (`138.4` rep1)
-- **`H23a` (32K):** `code` rep1 `124.6 tok/s` (`116.6` rep2), warm `edit` rep2 `181.5 tok/s` (`137.7` rep1)
-- **`H23_rel_256k` (256K):** `code` rep1 `120.0 tok/s` (`115.9` rep2), warm `edit` rep2 `171.6 tok/s` (`136.5` rep1)
+Logged directly by the Maya engine (`glm stat: decode ... | glm spec: ...`):
+- **`H22a` (`v1`, 32K):** `code` rep1 `123.6` (`117.3` rep2), warm `edit` rep2 `180.8 tok/s` (`138.4` rep1)
+- **`H23_rel_256k` (`v1`, 256K):** `code` rep1 `120.0` (`115.9` rep2), warm `edit` rep2 `171.6 tok/s` (`136.5` rep1)
+- **`H59b_x3gpu` (`v2`, 32K):** `code` rep1 **`145.38`** (`132.82` rep2), `prose` rep1 `93.71` (`103.78` rep2), `structured` `94.49` / `108.31`, warm `edit` rep1 `161.23` / rep2 **`204.41 tok/s`**
+- **`H59_rel_256k` (`v2`, 256K):** `code` rep1 **`139.40`** (`130.54` rep2), `prose` rep1 `92.45` (`101.55` rep2), `structured` `91.69` / `118.26`, warm `edit` rep1 `155.67` / rep2 **`196.26 tok/s`**
 
 ---
 
@@ -70,16 +76,14 @@ Logged directly by the Maya engine (`glm stat: decode ... | [maya] done: ...`) a
 
 Checked byte-for-byte text equality across the 8 `single`-phase requests in `speed_probe.py` (2 repeats × 4 workloads):
 
-- **`H23a` (32K) vs `H22a` (32K):** **8 / 8 exact bit-identical**
-- **`H23_rel_256k` (256K) vs `H23a` (32K):** **4 / 8 exact bit-identical** (`structured` 2/2 and `edit` 2/2 exact; `code` and `prose` diverged slightly because 256K KV allocation shifted VRAM expert cache slots from `7,258` to `7,232`, altering floating-point GPU-vs-CPU expert reduction order)
-- **`H23_rel_256k` (256K) and `H23a` (32K) vs `B0_v1186_default` (stock `v1.1.86`):** **4 / 8 exact bit-identical** (`structured` 2/2 and `edit` 2/2 exact; `code` and `prose` diverged in FP accumulation order across GPU/CPU kernels, while remaining non-degenerative and well-formed across 512 tokens)
-
-No quality shortcuts (no KV truncation, no lowered expert quantization, no relaxed draft pruning) were added.
+- **`H59b_x3gpu` (`v2`, 32K) vs `H26_ctrl` (`v1` PR cutoff, 32K):** **8 / 8 exact bit-identical**.
+- **`H59_rel_256k` (`v2`, 256K) vs `H23_rel_256k` (`v1`, 256K):** **8 / 8 exact bit-identical**.
+- **`H59_rel_256k` (256K) vs `H59b_x3gpu` (32K) and `B0_v1186_default` (stock `v1.1.86`):** **4 / 8 exact bit-identical** (`structured` 2/2 and `edit` 2/2 exact; `code` and `prose` diverged only because `256K` KV allocation shifted VRAM expert cache slots from `7,258` to `7,232`, altering floating-point reduction order between GPU and CPU lanes).
 
 ---
 
 ## What Was Not Tested
 
-- **Concurrency `--parallel > 1`:** Maya automatically disables DFlash2 above `--parallel 1`, switches to MTP, and disables KV streaming; our 12 commits were tuned only for `--parallel 1` + DFlash2.
+- **Concurrency `--parallel > 1`:** Maya automatically disables DFlash2 above `--parallel 1`, switches to MTP, and disables KV streaming; our 39 commits were tuned only for `--parallel 1` + DFlash2.
 - **Full 256K context saturation (`>74K`–`256K` prompts or multi-turn 256K soaks):** Tested up to `73,844` tokens via streamed RAM KV.
-- **Other hardware / backends:** Non-Blackwell NVIDIA cards (`sm_80`/`sm_89`/`sm_90`), multi-GPU splits, <128 GB host RAM (`MAYA_GLM_RAM_RESIDENT=0`), CPUs without AVX-512 VBMI2, AMD HIP/ROCm, and Windows builds were not benchmarked (`python3 tools/check_hip_compat.py` passed statically on `96d04e27`).
+- **Other hardware / backends:** Non-Blackwell NVIDIA cards (`sm_80`/`sm_89`/`sm_90`), multi-GPU splits, <128 GB host RAM (`MAYA_GLM_RAM_RESIDENT=0`), CPUs without AVX-512 VBMI2, AMD HIP/ROCm, and Windows builds were not benchmarked (`python3 tools/check_hip_compat.py` passed statically on `c3cd5983`).

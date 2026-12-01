@@ -1,7 +1,7 @@
 From 1348afac3433bce37c044212b441e07bd98f91c5 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 02:37:36 +0000
-Subject: [PATCH 02/12] hc: H2 adaptive window all-CPU split
+Subject: [PATCH 02/39] hc: H2 adaptive window all-CPU split
  (MAYA_GLM_WIN_ALLCPU_MAX_T)
 
 ---

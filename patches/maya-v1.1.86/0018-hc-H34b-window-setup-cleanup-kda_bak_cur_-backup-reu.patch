@@ -1,0 +1,130 @@
+From cb6cb900b438e62d47182752d4280bdd1107031f Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Tue, 1 Dec 2026 01:33:58 +0000
+Subject: [PATCH 18/39] hc: H34b window() setup cleanup & kda_bak_cur_ backup
+ reuse
+
+---
+ include/maya/core/glm_model.hpp |  2 +-
+ src/core/glm_dflash.cu          |  5 ++++-
+ src/core/glm_window.cu          | 30 +++++++++++++++---------------
+ 3 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/include/maya/core/glm_model.hpp b/include/maya/core/glm_model.hpp
+index bf437a2a..6cc78714 100644
+--- a/include/maya/core/glm_model.hpp
++++ b/include/maya/core/glm_model.hpp
+@@ -1055,7 +1055,7 @@ public:
+     /// greedy) row t's sample at counter sp->counter + t: what token-at-a-time decode would pick there.  Leaves the
+     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
+     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
+-                const maya::kernels::SamplerParams* sp = nullptr);
++                const maya::kernels::SamplerParams* sp = nullptr, bool fresh = true);
+     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
+     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
+     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after
+diff --git a/src/core/glm_dflash.cu b/src/core/glm_dflash.cu
+index f3b25f48..31cba102 100644
+--- a/src/core/glm_dflash.cu
++++ b/src/core/glm_dflash.cu
+@@ -1859,6 +1859,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
+     DraftAhead ahead;
+     bool ahead_queued = false;
+     uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t) pos_;
++    bool win_fresh = true;
+     for (;;) {
+         const int64_t N = pos_;
+         tnow = std::chrono::steady_clock::now();
+@@ -1933,6 +1934,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
+             cudaSetDevice(tail->dev_);
+             if (!D.inject(N, N + 1, ts, err)) return false;
+             lap(t_rest);
++            win_fresh = true;
+             sp.counter += 1;
+             ++produced;
+             last_tok_ = y2;
+@@ -1989,7 +1991,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
+                 ph_pushed += T - 1;
+                 ph_end += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hq1).count();
+             }
+-        } else if (!window(tok.data(), T, out.data(), err, &sp)) {
++        } else if (!window(tok.data(), T, out.data(), err, &sp, win_fresh)) {
+             return false;
+         }
+         lap(t_win);
+@@ -2049,6 +2051,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
+             return v != nullptr && std::atoi(v) != 0;
+         }();
+         if (!window_commit(keep, err, !pipe || commit_wait || !more)) return false;
++        win_fresh = false;
+         if (!pipe) {
+             cudaSetDevice(tail->dev_);
+             if (!D.inject(N, N + keep, ts, err)) return false;
+diff --git a/src/core/glm_window.cu b/src/core/glm_window.cu
+index 939fdd09..261f764a 100644
+--- a/src/core/glm_window.cu
++++ b/src/core/glm_window.cu
+@@ -385,6 +385,12 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
+         err = "glm window: the pinned window buffers did not allocate";
+         return false;
+     }
++    if (W.scr != nullptr && W.scr_h != nullptr) {
++        // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
++        W.scr_h[8] = 0xFF00u | (0x00FFu << 16);
++        W.scr_h[9] = 0x00FFu | (0xFF00u << 16);
++        cudaMemcpy(W.scr + 8, W.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice);
++    }
+     if (W.fetch_s == nullptr) {
+ #if !defined(MAYA_USE_HIP)
+         int lo = 0, hi = 0;
+@@ -1419,7 +1425,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
+ }
+ 
+ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& err,
+-                       const maya::kernels::SamplerParams* sp) {
++                       const maya::kernels::SamplerParams* sp, bool fresh) {
+     if (fast_ == nullptr || T < 1 || T > kWinMax) {
+         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
+         return false;
+@@ -1445,11 +1451,14 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string&
+     // between tokens: every device idle, the tiers' edits in; the recurrent states saved (window_commit restores them)
+     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+         cudaSetDevice(m->dev_);
+-        cudaStreamSynchronize(m->fast_->cs);
++        if (m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty())
++            cudaStreamSynchronize(m->fast_->cs);
+         if (!m->win_alloc(kWinMax, err)) return false;
+         if (!m->fast_boundary(err)) return false;
+-        // (a window of one token keeps it: nothing to restore)
+-        if (T > 1 && !m->spec_kda_copy(false)) {
++        // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
++        const bool cur = m->kda_bak_cur_ && !fresh;
++        m->kda_bak_cur_ = false;
++        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
+             err = "glm window: the recurrent-state backup did not allocate";
+             return false;
+         }
+@@ -1458,18 +1467,9 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string&
+         m->fast_->win.piped = false;
+         m->fast_->win.per_token = false;
+         auto& Wm = m->fast_->win;
+-        if (Wm.scr != nullptr) {
+-            // the claim and sticky words of both groups; words 8 / 9: the claim words that leave group A slots 0-3
+-            // and group B slots 4-7 (a staggered window's layer halves: fast_moe_window)
++        if (Wm.scr != nullptr)
++            // the claim and sticky words of both groups; words 8 / 9 hold the static group claim masks (initialized in win_alloc)
+             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
+-            if (Wm.scr_h != nullptr) {
+-                // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
+-                Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+-                Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
+-                cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
+-                                m->fast_->cs);
+-            }
+-        }
+     }
+     cudaSetDevice(dev_);
+     hlap(WH.h_setup);
+-- 
+2.56.1
+

@@ -1,7 +1,7 @@
 From 96d04e27381fb1c8c2f7e3b24c01a0a4f9b9ea96 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 16:10:42 +0000
-Subject: [PATCH 12/12] hc: H23 sm_120 4KB BlockSmem union + 40-reg 6-block
+Subject: [PATCH 12/39] hc: H23 sm_120 4KB BlockSmem union + 40-reg 6-block
  occupancy for EXL3 K2=8
 
 ---

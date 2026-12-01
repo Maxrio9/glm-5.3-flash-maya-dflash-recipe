@@ -1,0 +1,14 @@
+{
+  "test": "kv_streaming_needle_45k",
+  "max_context_configured": 262144,
+  "kv_resident_window": 32768,
+  "needle_line": 420,
+  "total_lines": 2800,
+  "needle_approx_depth_pct": 15.0,
+  "prompt_tokens": 73844,
+  "completion_tokens": 10,
+  "elapsed_s": 24.54,
+  "needle": "COBALT-FERN-8492",
+  "response_text": "COBALT-FERN-8492",
+  "exact_match": true
+}

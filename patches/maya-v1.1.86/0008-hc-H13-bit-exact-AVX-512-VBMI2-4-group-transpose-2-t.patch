@@ -1,7 +1,7 @@
 From 9921fc05dbccdbc3ce0de2ba50c568f2338dc90b Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 14:15:57 +0000
-Subject: [PATCH 08/12] hc: H13 bit-exact AVX-512 VBMI2 4-group transpose +
+Subject: [PATCH 08/39] hc: H13 bit-exact AVX-512 VBMI2 4-group transpose +
  2-tile unpack for EXL3 K2=8
 
 ---

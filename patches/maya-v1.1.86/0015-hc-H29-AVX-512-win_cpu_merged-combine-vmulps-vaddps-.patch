@@ -1,0 +1,130 @@
+From d4d244b9ca813e2c75c4e36b3a5280ef0b8e12be Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Mon, 30 Nov 2026 23:06:09 +0000
+Subject: [PATCH 15/39] hc: H29 AVX-512 win_cpu_merged combine (vmulps+vaddps)
+ + opt-in MAYA_GLM_CPU_PIN_1S
+
+---
+ include/maya/kernels/cpu/exl3_cpu.hpp |  2 ++
+ src/core/glm_fast_path.cu             | 37 +++++++++++++++++++++----
+ src/kernels/cpu/exl3_cpu.cpp          | 39 +++++++++++++++++++++++++++
+ 3 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/include/maya/kernels/cpu/exl3_cpu.hpp b/include/maya/kernels/cpu/exl3_cpu.hpp
+index 0f387e92..9c4306d3 100644
+--- a/include/maya/kernels/cpu/exl3_cpu.hpp
++++ b/include/maya/kernels/cpu/exl3_cpu.hpp
+@@ -86,5 +86,7 @@ void exl3_cpu_set_w16(bool on);
+ bool exl3_cpu_w16();
+ /// ... and, with the parts' acc summed over every slice, the outputs (the codebook's affine form, H, svh).
+ void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y);
++/// Weighted sum over `ne` expert output vectors (`out[r] = sum_{i < ne} w[i] * dn[i][r]`) in exact `i` order.
++void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out);
+ 
+ }  // namespace maya::kernels::cpu
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index 96c56039..a213b7c4 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -3611,11 +3611,7 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq,
+         const float* dn[8];
+         for (int i = 0; i < ne[j]; ++i)
+             dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+-        for (int r = 0; r < n_embd; ++r) {
+-            float m = 0.0f;
+-            for (int i = 0; i < ne[j]; ++i) m += w[j][i] * dn[i][r];
+-            out[r] = m;
+-        }
++        maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+     }
+     std::atomic_thread_fence(std::memory_order_release);
+     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
+@@ -4239,6 +4235,37 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
+         if (n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && !dflash_on_ && pin_env != nullptr &&
+             pin_env[0] != '\0' && std::atoi(pin_env) != 0)
+             lpin = lane_pin_cpus(threads, gpu_numa_node(dev_));
++#ifdef __linux__
++        static const bool pin_1s_env = [] {
++            const char* v = getenv("MAYA_GLM_CPU_PIN_1S");
++            return v != nullptr && std::atoi(v) != 0;
++        }();
++        if (pin_1s_env && n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && lpin.spread.empty()) {
++            const auto groups = cpu_groups();
++            if (groups.size() == 1 && (int) groups[0].second.size() >= threads) {
++                std::vector<int> first, rest;
++                std::vector<std::pair<int, int>> seen;
++                for (int c : groups[0].second) {
++                    const auto k = cpu_core(c);
++                    if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
++                        seen.push_back(k);
++                        first.push_back(c);
++                    } else {
++                        rest.push_back(c);
++                    }
++                }
++                std::vector<int> ordered = first;
++                ordered.insert(ordered.end(), rest.begin(), rest.end());
++                if ((int) ordered.size() >= threads) {
++                    F->cpu_pool->pin(ordered, true);
++                    F->cpu_pin = {ordered[(size_t) (threads - 1)]};
++                    std::fprintf(stderr, "glm fast: CUDA%d CPU lane 1-socket 1-to-1 pinned (%d threads: %zu physical + %d SMT)\n",
++                                 dev_, threads, std::min<size_t>((size_t) threads, first.size()),
++                                 std::max(0, threads - (int) first.size()));
++                }
++            }
++        }
++#endif
+     }
+     // the one-pool lane's fixed placement (lane_pin_cpus): spread, or what the shared pool already took
+     // (decided: by this PC's saved line or its timing - the shared pool's other parts follow)
+diff --git a/src/kernels/cpu/exl3_cpu.cpp b/src/kernels/cpu/exl3_cpu.cpp
+index af8406bc..e1070639 100644
+--- a/src/kernels/cpu/exl3_cpu.cpp
++++ b/src/kernels/cpu/exl3_cpu.cpp
+@@ -1736,4 +1736,43 @@ void exl3_cpu_band(const Exl3Part& m, const float* xh, float xsum, int c0, float
+     exl3_cpu_band_out(m, acc, xsum, c0, y);
+ }
+ 
++#if defined(EXL3_X86)
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
++#else
++__attribute__((target("avx512f,avx512bw")))
++#endif
++static void combine_weighted_avx512(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
++    int r = 0;
++    for (; r + 15 < n_embd; r += 16) {
++        __m512 m = _mm512_setzero_ps();
++        for (int i = 0; i < ne; ++i) {
++            const __m512 wv = _mm512_set1_ps(w[i]);
++            const __m512 dnv = _mm512_loadu_ps(dn[i] + r);
++            m = _mm512_add_ps(m, _mm512_mul_ps(wv, dnv));
++        }
++        _mm512_storeu_ps(out + r, m);
++    }
++    for (; r < n_embd; ++r) {
++        float m = 0.0f;
++        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
++        out[r] = m;
++    }
++}
++#endif
++
++void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
++#if defined(EXL3_X86)
++    if (exl3_cpu_tier() >= 2) {
++        combine_weighted_avx512(n_embd, ne, w, dn, out);
++        return;
++    }
++#endif
++    for (int r = 0; r < n_embd; ++r) {
++        float m = 0.0f;
++        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
++        out[r] = m;
++    }
++}
++
+ }  // namespace maya::kernels::cpu
+-- 
+2.56.1
+

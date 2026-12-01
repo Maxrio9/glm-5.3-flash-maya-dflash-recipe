@@ -1,0 +1,131 @@
+From efcf0ff14d3a2682c2a86e79c798110ab6e0e649 Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Tue, 1 Dec 2026 03:01:17 +0000
+Subject: [PATCH 23/39] hc: H41b AVX-512 x3_sum_pieces_128 and parallel
+ win_cpu_merged combine
+
+---
+ include/maya/kernels/cpu/exl3_cpu.hpp |  2 ++
+ src/core/glm_fast_path.cu             | 34 ++++++++++++++-------------
+ src/kernels/cpu/exl3_cpu.cpp          | 29 +++++++++++++++++++++++
+ 3 files changed, 49 insertions(+), 16 deletions(-)
+
+diff --git a/include/maya/kernels/cpu/exl3_cpu.hpp b/include/maya/kernels/cpu/exl3_cpu.hpp
+index 9c4306d3..b11cdd3e 100644
+--- a/include/maya/kernels/cpu/exl3_cpu.hpp
++++ b/include/maya/kernels/cpu/exl3_cpu.hpp
+@@ -88,5 +88,7 @@ bool exl3_cpu_w16();
+ void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y);
+ /// Weighted sum over `ne` expert output vectors (`out[r] = sum_{i < ne} w[i] * dn[i][r]`) in exact `i` order.
+ void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out);
++/// Sum `nq` 128-float pieces separated by `stride` floats into `out128` in exact `q = 0..nq-1` order.
++void exl3_cpu_sum_pieces_128(const float* base, size_t stride, int nq, float* out128);
+ 
+ }  // namespace maya::kernels::cpu
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index 11caf01f..b159b820 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -2888,11 +2888,7 @@ void x3_gate_up_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part* pt, i
+     namespace kc = maya::kernels::cpu;
+     float y[2][128], a[128];
+     for (int r = 0; r < 2; ++r) {
+-        for (int j = 0; j < 128; ++j) a[j] = 0.0f;
+-        for (int q = 0; q < R.E / kX3GuIn; ++q) {
+-            const float* aq = R.gu(r, q) + b * 128;
+-            for (int j = 0; j < 128; ++j) a[j] += aq[j];
+-        }
++        kc::exl3_cpu_sum_pieces_128(R.gu(r, 0) + (size_t) b * 128, (size_t) R.FF, R.E / kX3GuIn, a);
+         double xs = 0.0;   // (exl3_cpu_prepare's sum)
+         for (int k = 0; k < R.E / 128; ++k) xs += R.xsb(r)[k];
+         kc::exl3_cpu_band_out(pt[r], a, (float) xs, b * 128, y[r]);
+@@ -2930,11 +2926,7 @@ void x3_down_rows(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part& pd
+ // band b of the down output from its pieces
+ void x3_down_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part& pd, int b) {
+     float a[128];
+-    for (int j = 0; j < 128; ++j) a[j] = 0.0f;
+-    for (int q = 0; q < R.FF / kX3DnIn; ++q) {
+-        const float* aq = R.dp(q) + b * 128;
+-        for (int j = 0; j < 128; ++j) a[j] += aq[j];
+-    }
++    maya::kernels::cpu::exl3_cpu_sum_pieces_128(R.dp(0) + (size_t) b * 128, (size_t) R.E, R.FF / kX3DnIn, a);
+     float s = 0.0f;
+     for (int j = 0; j < R.FF / 128; ++j) s += R.xds()[j];
+     maya::kernels::cpu::exl3_cpu_band_out(pd, a, s, b * 128, R.dn() + (size_t) b * 128);
+@@ -3619,12 +3611,22 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq,
+         else run_half(0, *F->win_lane[0]->pool);
+         while (done.load(std::memory_order_acquire) == 0) cpu_relax();
+     }
+-    for (int j = 0; j < nb; ++j) {
+-        float* out = ans[j]->part;
+-        const float* dn[8];
+-        for (int i = 0; i < ne[j]; ++i)
+-            dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+-        maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
++    if (nb >= 2 && own && F->cpu_pool != nullptr) {
++        F->cpu_pool->run(nb, [&](int j) {
++            float* out = ans[j]->part;
++            const float* dn[8];
++            for (int i = 0; i < ne[j]; ++i)
++                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
++            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
++        });
++    } else {
++        for (int j = 0; j < nb; ++j) {
++            float* out = ans[j]->part;
++            const float* dn[8];
++            for (int i = 0; i < ne[j]; ++i)
++                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
++            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
++        }
+     }
+     std::atomic_thread_fence(std::memory_order_release);
+     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
+diff --git a/src/kernels/cpu/exl3_cpu.cpp b/src/kernels/cpu/exl3_cpu.cpp
+index e1070639..8ba7be64 100644
+--- a/src/kernels/cpu/exl3_cpu.cpp
++++ b/src/kernels/cpu/exl3_cpu.cpp
+@@ -1759,6 +1759,21 @@ static void combine_weighted_avx512(int n_embd, int ne, const float* w, const fl
+         out[r] = m;
+     }
+ }
++
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
++#else
++__attribute__((target("avx512f,avx512bw")))
++#endif
++static void sum_pieces_128_avx512(const float* base, size_t stride, int nq, float* out128) {
++    __m512 a[8];
++    for (int k = 0; k < 8; ++k) a[k] = _mm512_setzero_ps();
++    for (int q = 0; q < nq; ++q) {
++        const float* p = base + (size_t) q * stride;
++        for (int k = 0; k < 8; ++k) a[k] = _mm512_add_ps(a[k], _mm512_loadu_ps(p + 16 * k));
++    }
++    for (int k = 0; k < 8; ++k) _mm512_storeu_ps(out128 + 16 * k, a[k]);
++}
+ #endif
+ 
+ void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
+@@ -1775,4 +1790,18 @@ void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float*
+     }
+ }
+ 
++void exl3_cpu_sum_pieces_128(const float* base, size_t stride, int nq, float* out128) {
++#if defined(EXL3_X86)
++    if (exl3_cpu_tier() >= 2) {
++        sum_pieces_128_avx512(base, stride, nq, out128);
++        return;
++    }
++#endif
++    for (int j = 0; j < 128; ++j) out128[j] = 0.0f;
++    for (int q = 0; q < nq; ++q) {
++        const float* p = base + (size_t) q * stride;
++        for (int j = 0; j < 128; ++j) out128[j] += p[j];
++    }
++}
++
+ }  // namespace maya::kernels::cpu
+-- 
+2.56.1
+

@@ -1,7 +1,7 @@
 From 097e93ba75da84ffb27be4e745d26d8142d255ce Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 13:40:29 +0000
-Subject: [PATCH 06/12] hc: H12a batched route-first + scratch expert dedup +
+Subject: [PATCH 06/39] hc: H12a batched route-first + scratch expert dedup +
  moe_fetch_win (MAYA_GLM_WIN_FETCH_BATCH)
 
 ---
