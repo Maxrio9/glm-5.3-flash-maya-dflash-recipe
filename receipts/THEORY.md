@@ -34,3 +34,13 @@ For an average 4-token verify window (~3.6 emitted tokens):
 4. **EXL3 batched window kernel (`exl3::win_experts` in `exl3.cu`):** Attack `moe_experts` (`12.95 ms`, #1 GPU kernel).
 5. **Batched `kda_tokens` & `hc` kernels (`2.44 + 4.46 = 6.90 ms`):** Reduce launch overhead in verify windows.
 - **Hardware scope:** Measured on NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB GDDR7, `sm_120`, 600 W), Intel Xeon w7-3465X (28c/56t, AVX-512), 128 GB DDR5-4800, PCIe Gen5 x16. Other machines will have different bandwidth ceilings.
+
+---
+
+## `v3` Addendum (Prefill & Multi-User Concurrency)
+
+In `v3` (`glm53-dflash-opt-v3`, `2cae96bd`), three architectural bottlenecks beyond the `c=1` single-stream model were removed:
+
+1. **Multi-slot concurrency (`--parallel 8` + DFlash2):** Weight-reading an `~12.6 MB` active/resident expert set once across up to `8` concurrent conversations amortizes VRAM & DDR5 expert bandwidth across up to `48` tokens/step (water-fill DFlash2). Moving sequence state snapshots to pinned host RAM (`+1.14 GB` VRAM) + promo-first `25% / cap 8` PCIe/CPU routing + batched/CUDA-graphed `draft_batch` + optional Intel AMX-BF16 CPU EXL3 pushed `c=8` throughput from `66.9 → 166.6 tok/s` (`2.49×`) and `1.5K`-prompt `c=8` from `42.0 → 98.6 tok/s` (`2.35×`).
+2. **`--parallel 1` vs `--parallel 8` VRAM headroom (`c=1` tradeoff):** Reserving 8 KV caches, 8 DFlash2 KV rings, batch scratch, and multi-DFlash backup buffers reduces resident VRAM experts from `7,258` (`85.30 GB`) to `6,843` (`80.43 GB`, `-415` slots), which raises PCIe/CPU miss rate for a lone request (`c=1`) while multiplying multi-request (`c=2..8`) throughput.
+3. **Long-context prefill (`2K → 64K`):** Balancing CPU/PCIe offload on `2K–8K` chunks (`910 → 1,857–1,889 tok/s` at `2K`), expanding the `w16` dequant cache to `256 MB`, upgrading EXL3 TC kernels to `BM=64`, adding chunkwise WY KDA (`kda_conv_v4`), and providing opt-in TF32/BF16 Tensor Core MLA/gate paths raised `64K` prefill from `3,233 → 4,224 tok/s` (lossless FP32, `12.23 s`) and `4,720 tok/s` (TF32/BF16-TC opt-in, `10.94 s`).

@@ -1,7 +1,7 @@
 From 58c27cb81bf461a9c7f399471467680c03f3805c Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 03:39:20 +0000
-Subject: [PATCH 25/39] hc: H43 zero-spill kda_prep_win & win_combine and cut
+Subject: [PATCH 25/72] hc: H43 zero-spill kda_prep_win & win_combine and cut
  kda_rec_win barriers
 
 ---

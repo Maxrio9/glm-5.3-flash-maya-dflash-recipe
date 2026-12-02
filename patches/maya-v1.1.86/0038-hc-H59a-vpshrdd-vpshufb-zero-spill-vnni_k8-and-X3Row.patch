@@ -1,7 +1,7 @@
 From 6ef44dfdc26da7b3e9e051f2683dc79f7393c355 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 10:30:29 +0000
-Subject: [PATCH 38/39] hc: H59a vpshrdd+vpshufb zero-spill vnni_k8 and X3Rows
+Subject: [PATCH 38/72] hc: H59a vpshrdd+vpshufb zero-spill vnni_k8 and X3Rows
  stride padding
 
 ---

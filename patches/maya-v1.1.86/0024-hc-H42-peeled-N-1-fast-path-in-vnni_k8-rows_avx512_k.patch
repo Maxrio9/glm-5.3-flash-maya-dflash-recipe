@@ -1,7 +1,7 @@
 From 24ba802b37fbd5a89c43cdf517e0f5782d6c573d Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 03:20:09 +0000
-Subject: [PATCH 24/39] hc: H42 peeled N=1 fast path in vnni_k8 rows_avx512_k8
+Subject: [PATCH 24/72] hc: H42 peeled N=1 fast path in vnni_k8 rows_avx512_k8
 
 ---
  src/kernels/cpu/exl3_cpu.cpp | 183 +++++++++++++++++++++++++++++++++++

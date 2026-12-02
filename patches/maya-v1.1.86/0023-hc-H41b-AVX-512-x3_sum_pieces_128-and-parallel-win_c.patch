@@ -1,7 +1,7 @@
 From efcf0ff14d3a2682c2a86e79c798110ab6e0e649 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 03:01:17 +0000
-Subject: [PATCH 23/39] hc: H41b AVX-512 x3_sum_pieces_128 and parallel
+Subject: [PATCH 23/72] hc: H41b AVX-512 x3_sum_pieces_128 and parallel
  win_cpu_merged combine
 
 ---

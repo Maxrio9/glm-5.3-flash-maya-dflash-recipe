@@ -1,0 +1,26 @@
+From 953420e5762ed63ebb6a9d38ceb0dbde623f5742 Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Wed, 2 Dec 2026 04:10:32 +0000
+Subject: [PATCH 62/72] glm rows: default MAYA_GLM_ROWS_PCIE_PROMO_ONLY=1 for
+ promo-first CPU/PCIe balance (C7a)
+
+---
+ src/core/glm_rows.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/core/glm_rows.cu b/src/core/glm_rows.cu
+index e2ed5727..776befb4 100644
+--- a/src/core/glm_rows.cu
++++ b/src/core/glm_rows.cu
+@@ -995,7 +995,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
+     }();
+     static const int pcie_promo_only_env = [] {
+         const char* v = getenv("MAYA_GLM_ROWS_PCIE_PROMO_ONLY");
+-        return v != nullptr ? std::atoi(v) : 0;
++        return v != nullptr ? std::atoi(v) : 1;
+     }();
+     static const int pcie_scratch_min_freq_env = [] {
+         const char* v = getenv("MAYA_GLM_ROWS_PCIE_SCRATCH_MIN_FREQ");
+-- 
+2.56.1
+

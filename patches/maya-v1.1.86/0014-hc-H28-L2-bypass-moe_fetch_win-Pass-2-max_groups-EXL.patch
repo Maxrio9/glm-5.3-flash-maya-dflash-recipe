@@ -1,7 +1,7 @@
 From 6552cad6308742a36e259f3a21940bcbb0d630f6 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 22:20:11 +0000
-Subject: [PATCH 14/39] hc: H28 L2-bypass moe_fetch_win + Pass-2 max_groups +
+Subject: [PATCH 14/72] hc: H28 L2-bypass moe_fetch_win + Pass-2 max_groups +
  EXL3 __funnelshift_r & __ldcs
 
 ---

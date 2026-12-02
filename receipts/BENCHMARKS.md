@@ -1,8 +1,50 @@
-# Benchmark Receipts & Hill-Climb Ledger (`v1` & `v2`)
+# Benchmark Receipts & Hill-Climb Ledger (`v1`, `v2` & `v3`)
 
-All measurements in this repository come from **one specific Linux workstation** running [`Maxrio9/project-maya` at release `glm53-dflash-opt-v2`](https://github.com/Maxrio9/project-maya/releases/tag/glm53-dflash-opt-v2) (`c3cd598384ed9f8056a6bcbf6f47e8b10f909128`), building atop [`glm53-dflash-opt-v1`](https://github.com/Maxrio9/project-maya/tree/glm53-dflash-opt-v1) (`96d04e27`) and upstream [`mw00/project-maya` `v1.1.86`](https://github.com/mw00/project-maya/commit/38f1b77f).
+All measurements in this repository come from **one specific Linux workstation** running [`Maxrio9/project-maya` up to release `glm53-dflash-opt-v3`](https://github.com/Maxrio9/project-maya/releases/tag/glm53-dflash-opt-v3) (`2cae96bdbfb03e633f37cf4c412eec371433387c`), building atop [`glm53-dflash-opt-v2`](https://github.com/Maxrio9/project-maya/releases/tag/glm53-dflash-opt-v2) (`c3cd5983`), [`glm53-dflash-opt-v1`](https://github.com/Maxrio9/project-maya/tree/glm53-dflash-opt-v1) (`96d04e27`), and upstream [`mw00/project-maya` `v1.1.86`](https://github.com/mw00/project-maya/commit/38f1b77f).
 
-> **Portability notice:** Results on different GPUs, PCIe topologies, system RAM sizes/speeds, CPU ISAs, Windows, or ROCm will differ and have not been measured here.
+> **Portability notice:** Results on different GPUs, PCIe topologies, system RAM sizes/speeds, CPU ISAs (AVX-512 VBMI2 / Intel AMX-BF16), Windows, or ROCm will differ and have not been measured here.
+
+---
+
+<a id="v3-concurrency-prefill--single-parity-pc_probepy"></a>
+
+## `v3` Concurrency, Prefill & Single Parity (`pc_probe.py`)
+
+Measured with `pc_probe.py` (`greedy`, `thinking off`, `4.05bpw` + `DFlash2 Q4_K_M`, `2cae96bd` / `63495723` / `09439eb7` vs `BS*` Stock `v1.1.86` and `BV*` `v2` `c3cd5983`):
+
+### Multi-User Concurrency (`--parallel 8` + DFlash2, `32K` ctx)
+
+| Run / Receipt | Engine Commit & Profile | `c=1` agg / stream | `c=2` agg | `c=4` agg | `c=8` agg | `c=8` stream | `c=8` p95 TTFT | Spec Acc / Errs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `BS2_concur_dflash` ([log](runs/BS2_concur_dflash.txt)) | Stock `v1.1.86` (`38f1b77f`, DFlash disabled >1) | 42.81 / 39.66 | 55.16 | 55.28 | 59.97 | 8.23 | *(empty chunk)* | 0 errs |
+| `BV2_concur_dflash` ([log](runs/BV2_concur_dflash.txt)) | `v2` (`c3cd5983`) | 45.95 / 53.02 | 59.92 | 60.72 | 66.93 | 10.01 | 4.24 s | 0 errs |
+| `C12v3_concur_def` ([log](runs/C12v3_concur_def.txt)) | `v3` (`a6d2a67f`, `LANE=52`, `AMX=0`) | 86.35 / 101.39 | 141.18 | 146.30 | **164.73** | **30.05** | **1.00 s** | 96.8% / 0 errs |
+| `C13v2_concur_def` ([log](runs/C13v2_concur_def.txt)) | `v3` (`63495723`, `LANE=52`, `AMX=0`) | 84.46 / 99.57 | 141.07 | 144.82 | 158.08 | 27.89 | 1.09 s | 97.3% / 0 errs |
+| **`C13v2_concur_amx`** ([log](runs/C13v2_concur_amx.txt)) | **`v3` (`63495723`, `LANE=28`, `AMX=1`)** | 84.68 / 99.82 | **141.26** | **147.12** | **166.57** | 28.78 | 1.14 s | 97.2% / 0 errs |
+| `C16_concur` ([log](runs/C16_concur.txt)) | `v3` `2cae96bd` + `cols64` (`LANE=28`, `AMX=1`) | **88.09 / 103.97** | 139.16 | 146.79 | 164.00 | 28.45 | 1.17 s | 97.3% / 0 errs |
+
+### Long-Prompt Concurrency (~`1.5K`-word cold prompts, `128` out, `--parallel 8`)
+
+| Run / Receipt | Engine Commit & Profile | `c=1` agg / stream | `c=2` agg | `c=4` agg | `c=8` agg | `c=8` stream | `c=8` p95 TTFT | Spec Acc / Errs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `BS4_concur_long` ([log](runs/BS4_concur_long.txt)) | Stock `v1.1.86` (`38f1b77f`) | 30.88 / 54.04 | 35.52 | 38.35 | 40.41 | 7.98 | 14.77 s | 0 errs |
+| `BV4_concur_long` ([log](runs/BV4_concur_long.txt)) | `v2` (`c3cd5983`) | 32.93 / 61.00 | 38.03 | 39.35 | 42.04 | 8.58 | 14.78 s | 0 errs |
+| **`C13v2_long_amx`** ([log](runs/C13v2_long_amx.txt)) | **`v3` (`63495723`, `LANE=28`, `AMX=1`)** | 58.23 / 97.12 | **84.01** | **91.09** | **98.59** | 19.36 | **6.05 s** | 96.6% / 0 errs |
+| `C16_concur_long` ([log](runs/C16_concur_long.txt)) | `v3` `2cae96bd` + `cols64` (`LANE=28`, `AMX=1`) | **58.39** / 95.68 | 79.62 | 88.11 | 97.44 | **19.48** | 6.07 s | 96.0% / 0 errs |
+
+### Long-Context Prefill (`2K → 64K`, `128K` ctx) & Needle Recall
+
+| Run / Receipt | Engine & Precision Mode | `2K` (`tok/s`) | `8K` (`tok/s`) | `16K` (`tok/s`) | `32K` (`tok/s`) | `64K` (`tok/s`) | `64K` TTFT | Stream ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `BS1_prefill` *(via `ttfc_s`)* | Stock `v1.1.86` FP32 | 910.1 | 2,399.8 | 3,046.7 | 3,210.1 | 3,226.9 | 16.01 s | — |
+| `BV1_prefill` ([log](runs/BV1_prefill.txt)) | `v2` (`c3cd5983`) FP32 | 910.1 | 2,397.9 | 3,066.4 | 3,218.2 | 3,233.3 | 15.98 s | 67,261 |
+| `C6b_pf_bal_prefill` ([log](runs/C6b_pf_bal_prefill.txt)) | `v3` (`15a80cd9`) Lossless FP32 | **1,857.46** | **3,603.62** | **3,936.03** | 4,127.15 | 4,198.61 | 12.30 s | — |
+| **`P5a_lossless`** ([log](runs/P5a_lossless.txt)) | **`v3` (`09439eb7`) Lossless FP32** | 1,825.26 | 3,563.14 | 3,826.41 | **4,179.61** | **4,223.64** | **12.23 s** | **49,117** |
+| **`P5a_optin`** ([log](runs/P5a_optin.txt)) | **`v3` (`09439eb7`) Opt-In TF32 / BF16-TC** | **1,888.93** | **3,647.30** | **4,248.24** | **4,630.99** | **4,719.93** | **10.94 s** | **44,377** |
+
+- **32K & 64K Needle Recall ([`runs/Q5_needle_32k_64k.txt`](runs/Q5_needle_32k_64k.txt)):** Passed both `34,898`-token (`9.70 s`, `3,598.6 tok/s`, `"COBALT-FALCON-9471"`) and `69,714`-token (`18.71 s`, `3,726.7 tok/s`, `"AMBER-GLACIER-6823"`) exact recall on the lossless prefill config.
+- **Single-User Final Build Parity ([`runs/C16_single_parity.txt`](runs/C16_single_parity.txt)):** `2cae96bd` (`C16a`) measured `code 139.93`, `prose 99.39`, `structured 106.19`, `edit 188.76 tok/s` (`TTFC 0.32 / 0.32 / 0.39 / 1.70 s`, `7,258` resident VRAM slots, `23` lent experts, **`9/9` exact `text_sha256` greedy parity** vs `BV0_single` `c3cd5983`, `0` errors).
+- **Empty-chunk note on `BS2_concur_dflash.txt` / `BS1_prefill`:** Stock `v1.1.86` emitted an empty SSE chunk at `t=0` before prefill finished; `BS1_prefill` prefill speeds above use first *content* token (`ttfc_s`), matching `BV1_prefill`, whereas `BS2_concur_dflash` `agg_tok/s` measures full request completion wall time accurately despite `ttft_p50=0.00` in its raw text output.
 
 ---
 

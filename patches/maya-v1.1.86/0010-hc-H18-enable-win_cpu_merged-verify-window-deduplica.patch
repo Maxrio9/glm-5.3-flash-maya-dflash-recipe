@@ -1,7 +1,7 @@
 From 17300eb4cc9361719de08d32680fc2c4d6b79988 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 15:15:58 +0000
-Subject: [PATCH 10/39] hc: H18 enable win_cpu_merged verify-window
+Subject: [PATCH 10/72] hc: H18 enable win_cpu_merged verify-window
  deduplication on 1-socket hosts (MAYA_GLM_WIN_CPU_MERGE)
 
 ---

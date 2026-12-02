@@ -1,0 +1,976 @@
+From ed55d5599a36037938664eb57f1c20d59783a568 Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Tue, 1 Dec 2026 22:53:45 +0000
+Subject: [PATCH 52/72] dflash: add multi-slot batched DFlash2 verification for
+ c=2..4 via mtpw (MAYA_GLM_MULTI_DFLASH)
+
+---
+ include/maya/core/glm_dflash.hpp |  12 ++
+ include/maya/core/glm_model.hpp  |  22 ++-
+ src/core/glm_dflash.cu           | 226 ++++++++++++++++++++++++++++++-
+ src/core/glm_fast_path.cu        |   2 +-
+ src/core/glm_model.cu            |   4 +
+ src/core/glm_mtp_rows.cu         | 194 ++++++++++++++++++++++++--
+ src/core/glm_multi.cu            |   4 +-
+ src/core/glm_rows.cu             |  15 +-
+ src/program/generate.cpp         |  92 +++++++++++--
+ 9 files changed, 541 insertions(+), 30 deletions(-)
+
+diff --git a/include/maya/core/glm_dflash.hpp b/include/maya/core/glm_dflash.hpp
+index 0f9c5219..cfef8e50 100644
+--- a/include/maya/core/glm_dflash.hpp
++++ b/include/maya/core/glm_dflash.hpp
+@@ -53,8 +53,20 @@ public:
+     size_t bytes() const;                          // device bytes it holds
+     int block() const;                             // dflash.block_size: the anchor and up to block - 1 drafts
+     int ctx() const;                               // the context positions a draft attends to (its sliding window)
++    int K() const;                                 // number of target layers captured
+     const std::vector<int>& target_layers() const; // the trunk layers whose inputs it reads, in its feature order
+     std::string describe() const;
++    /// Multi-slot KV rings (MAYA_GLM_MULTI_DFLASH): allocate independent K/V rings for slots 0..n_slots-1.
++    bool ensure_slots(int n_slots, std::string& err);
++    void select_slot(int slot);
++    int cur_slot() const;
++    /// Clear only the shared prompt-capture staging table without touching any slot's KV ring.
++    void clear_stage();
++    /// Whether the currently selected slot holds position `p` in its KV ring.
++    bool has_pos(int64_t p) const;
++    /// Inject `n` consecutive positions [p0, p0 + n) directly from contiguous device features [n][K][E] into the
++    /// currently selected slot's KV ring on stream `s` (used by multi-slot batched verification).
++    bool inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream_t s, std::string& err);
+ 
+     /// The pinned staging the trunk's passes copy their captured rows into: n_embd floats for target layer k of
+     /// position p.  staged(p, k) records that the copy was queued (any thread).
+diff --git a/include/maya/core/glm_model.hpp b/include/maya/core/glm_model.hpp
+index 8c4afec0..93dd51ac 100644
+--- a/include/maya/core/glm_model.hpp
++++ b/include/maya/core/glm_model.hpp
+@@ -983,12 +983,18 @@ public:
+     // mtpw_draft_take; several groups may be between their front and their commit at once (each conversation in one).
+     static int multi_mtp_setting();                       // the drafts a window carries at most (0: off)
+     static int multi_mtp_cap();                           // a group's rows at most (MAYA_GLM_MULTI_MTP_ROWS)
++    static int multi_dflash_setting();                    // multi-slot DFlash in --parallel N (default 1 when --dflash)
++    static int multi_dflash_max();                        // max active conversations for multi-slot DFlash (default 4)
++    static int multi_dflash_cap();                        // max rows per verify group in multi-slot DFlash (default 16)
+     struct MtpRows;
+     MtpRows* mtpw_ = nullptr;
+     bool mtpw_alloc(std::string& err);                    // load, every part: before the pool
++    bool mtpw_alloc_dflash(std::string& err);             // load, single GPU --dflash --parallel > 1: before the pool
+     bool mtpw_setup(std::string& err);                    // fast_setup, every part: before the pool
+     void mtpw_destroy();
+     bool mtpw_ok() const;                                 // set up on every part, the NextN block on the last
++    bool mtpw_dflash_ok() const;                          // set up on single GPU with multi-slot DFlash
++    int mtpw_window() const;                              // a window's rows at most (1: off)
+     /// The group's rows through every part but the last (nothing waited for).  tokens: every conversation's window
+     /// one after another (counts[i] rows each); positions advance by counts[i] there.
+     bool mtpw_front(const int* seqs, const int* counts, int n, const int32_t* tokens, std::string& err);
+@@ -1006,6 +1012,11 @@ public:
+     bool mtpw_draft_queue(const int* seqs, const int* keep, int n, const int32_t* written, const int32_t* last,
+                           const int* drafts, std::string& err);
+     bool mtpw_draft_take(int32_t* out, std::string& err);   // the drafts, conversation after conversation
++    /// Multi-slot DFlash post-commit: injects each conversation's kept captured features into its KV slot and drafts
++    /// up to nd[i] tokens (stride elements per conversation in `out`, -1 terminated).
++    bool mtpw_dflash_inject_and_draft(const int* seqs, const int* counts, const int* keep, int n, const int32_t* last,
++                                      const int* nd, const uint8_t* valid, float p_min, int stride, int32_t* out,
++                                      std::string& err);
+     uint64_t mtpw_steps_ = 0, mtpw_rows_ = 0;              // (statistics: verify steps and rows, every group)
+     // MAYA_GLM_MTPW_CREWS=1: the group's rows enqueued by the parts' own workers (the host's serial launch chain,
+     // which a row-4 group's round otherwise spends ~80-100 ms on, runs on all the parts at once).  The workers keep
+@@ -1021,7 +1032,6 @@ private:
+     bool rows_bind_win(const int* seqs, const int* counts, int n, RowSeq* rw, std::string& err);
+     bool mtpw_part(const int* seqs, const int* counts, int n, const int32_t* tokens,
+                    const maya::kernels::SamplerParams* sps, Glm5Model* prev, bool last, std::string& err);
+-    int mtpw_window() const;                              // a window's rows at most (1: off)
+     void mtpw_bind(int sq, RowSeq& r) const;
+     bool mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float* h, const int32_t* next, float* emb_h,
+                          std::string& err);
+@@ -1030,7 +1040,7 @@ private:
+     bool mtpw_commit_part(const int* seqs, const int* counts, const int* keep, int n, std::string& err);
+     bool rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err);
+     bool rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::string& err);
+-    bool rows_layers(RowSeq* rw, int n, std::string& err);
++    bool rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap = nullptr);
+     bool rows_dsa(int il, RowSeq* rw, int n, std::string& err);   // (rows_layers' parts: a DSA mixer, a MoE FFN)
+     bool rows_moe(int il, RowSeq* rw, int n, std::string& err);
+     bool rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* sps, int n, std::string& err);
+@@ -1107,6 +1117,7 @@ public:
+     bool dflash_load(const std::string& path, int dev, std::string& err);
+     bool dflash_bind(std::string& err);                    // after the parts loaded: the captures wired
+     void dflash_capture(int il, const float* R, int n, int64_t p0, float* scratch, int rows, cudaStream_t s);
++    void dflash_capture_strided(int il, const float* R0, size_t row_stride, int n, float* df_cap, cudaStream_t s);
+     /// a layer of this part is one the drafter reads (its token pass then copies rows out: no replayed graph)
+     bool dflash_captures_here() const {
+         if (cap_d_ == nullptr) return false;
+@@ -1115,6 +1126,13 @@ public:
+         return false;
+     }
+     bool dflash_ready() const;
++    void dflash_select_seq(int sq);
++    void dflash_reset_seq(int sq);
++    void dflash_clear_stage();
++    bool dflash_seq_has(int sq, int64_t p) const;
++    bool dflash_inject_seq(int sq, int64_t lo, int64_t hi, std::string& err);
++    bool dflash_draft_seq(int sq, int32_t anchor, int64_t n_past, int n_max, float p_min, std::vector<int32_t>& out,
++                          std::string& err);
+     void dflash_reset();
+     /// The DFlash decode (Strata's serial speculative loop with a block drafter): each round the drafter's block for
+     /// the last token (up to n_max drafts, fewer where the selector's confidence is below p_min; n_max < 0: the
+diff --git a/src/core/glm_dflash.cu b/src/core/glm_dflash.cu
+index fb8847a7..0391c286 100644
+--- a/src/core/glm_dflash.cu
++++ b/src/core/glm_dflash.cu
+@@ -174,6 +174,19 @@ __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float
+     }
+ }
+ 
++__global__ void hc_mean_strided_kernel(const float* __restrict__ R0, size_t r_stride, int hc, int E,
++                                       float* __restrict__ out0, size_t out_stride) {
++    const int t = blockIdx.x;
++    const float* r = R0 + (size_t) t * r_stride;
++    float* dst = out0 + (size_t) t * out_stride;
++    const float inv = 1.0f / (float) hc;
++    for (int e = threadIdx.x; e < E; e += blockDim.x) {
++        float a = 0.0f;
++        for (int s = 0; s < hc; ++s) a += r[(size_t) s * E + e];
++        dst[e] = a * inv;
++    }
++}
++
+ // y = x * rsqrt(mean(x^2) + eps) * w, a row per block
+ __global__ void rms_rows_kernel(const float* __restrict__ x, int ldx, const float* __restrict__ w, float eps, int n,
+                                 float* __restrict__ y, int ldy) {
+@@ -847,6 +860,13 @@ struct GlmDflash::Impl {
+     __half *Kr = nullptr, *Vr = nullptr;
+     long long* kv_pos = nullptr;
+     std::vector<int64_t> kv_pos_h;
++    struct KvSlot {
++        __half *Kr = nullptr, *Vr = nullptr;
++        long long* kv_pos = nullptr;
++        std::vector<int64_t> kv_pos_h;
++    };
++    std::vector<KvSlot> slots;
++    int cur_slot = 0;
+     // the trunk's staging (pinned): ring x K x E floats; per slot the position staged and the layers that arrived
+     float* stage = nullptr;
+     std::mutex mu;
+@@ -885,6 +905,7 @@ struct GlmDflash::Impl {
+     struct DraftGraph {
+         int B = 0, head_type = 0, head_mma = 0;
+         const void* head_w = nullptr;
++        const void* Kr = nullptr;
+         cudaStream_t s = nullptr;
+         cudaGraphExec_t exec[3] = {nullptr, nullptr, nullptr};
+     };
+@@ -937,6 +958,12 @@ GlmDflash::~GlmDflash() {
+     if (d_->Kr) cudaFree(d_->Kr);
+     if (d_->Vr) cudaFree(d_->Vr);
+     if (d_->kv_pos) cudaFree(d_->kv_pos);
++    for (int i = 0; i < (int) d_->slots.size(); ++i) {
++        if (i == d_->cur_slot) continue;
++        if (d_->slots[(size_t) i].Kr) cudaFree(d_->slots[(size_t) i].Kr);
++        if (d_->slots[(size_t) i].Vr) cudaFree(d_->slots[(size_t) i].Vr);
++        if (d_->slots[(size_t) i].kv_pos) cudaFree(d_->slots[(size_t) i].kv_pos);
++    }
+     if (d_->stage) { if (dflash_gpu_stage()) cudaFree(d_->stage); else cudaFreeHost(d_->stage); }
+     if (d_->tok_h) cudaFreeHost(d_->tok_h);
+     if (d_->conf_h) cudaFreeHost(d_->conf_h);
+@@ -984,7 +1011,81 @@ cudaStream_t GlmDflash::stream() {
+ }
+ int GlmDflash::block() const { return d_->block; }
+ int GlmDflash::ctx() const { return d_->window; }
++int GlmDflash::K() const { return d_->K; }
+ const std::vector<int>& GlmDflash::target_layers() const { return d_->tl; }
++int GlmDflash::cur_slot() const { return d_->cur_slot; }
++
++bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
++    Impl& m = *d_;
++    if (n_slots <= 1) return true;
++    if (m.slots.empty()) {
++        m.slots.resize(1);
++        m.cur_slot = 0;
++    }
++    if ((int) m.slots.size() >= n_slots) return true;
++    int cur = 0;
++    cudaGetDevice(&cur);
++    if (!ck(cudaSetDevice(m.dev), "set device", err)) return false;
++    const size_t kv_bytes = (size_t) m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half);
++    const size_t pos_bytes = (size_t) m.ring * sizeof(long long);
++    const int old_n = (int) m.slots.size();
++    m.slots.resize((size_t) n_slots);
++    for (int i = old_n; i < n_slots; ++i) {
++        auto& sl = m.slots[(size_t) i];
++        if (!ck(cudaMalloc((void**) &sl.Kr, kv_bytes), "multi-slot Kr", err) ||
++            !ck(cudaMalloc((void**) &sl.Vr, kv_bytes), "multi-slot Vr", err) ||
++            !ck(cudaMalloc((void**) &sl.kv_pos, pos_bytes), "multi-slot kv_pos", err) ||
++            !ck(cudaMemset(sl.kv_pos, 0xff, pos_bytes), "multi-slot kv_pos reset", err)) {
++            cudaSetDevice(cur);
++            return false;
++        }
++        sl.kv_pos_h.assign((size_t) m.ring, -1);
++    }
++    cudaSetDevice(cur);
++    std::fprintf(stderr, "glm dflash: allocated %d multi-slot KV rings (%.0f MB extra on CUDA%d)\n",
++                 n_slots, (double) (n_slots - old_n) * (2.0 * kv_bytes + pos_bytes) / 1048576.0, m.dev);
++    return true;
++}
++
++void GlmDflash::select_slot(int slot) {
++    Impl& m = *d_;
++    if (m.slots.empty() || slot < 0 || slot >= (int) m.slots.size() || slot == m.cur_slot) return;
++    if (m.inj_pending && m.is != nullptr) {
++        int cur = 0;
++        cudaGetDevice(&cur);
++        cudaSetDevice(m.dev);
++        cudaStreamSynchronize(m.is);
++        cudaSetDevice(cur);
++        m.inj_pending = false;
++    }
++    auto& old_sl = m.slots[(size_t) m.cur_slot];
++    old_sl.Kr = m.Kr;
++    old_sl.Vr = m.Vr;
++    old_sl.kv_pos = m.kv_pos;
++    old_sl.kv_pos_h.swap(m.kv_pos_h);
++    auto& new_sl = m.slots[(size_t) slot];
++    m.Kr = new_sl.Kr;
++    m.Vr = new_sl.Vr;
++    m.kv_pos = new_sl.kv_pos;
++    m.kv_pos_h.swap(new_sl.kv_pos_h);
++    new_sl.Kr = nullptr;
++    new_sl.Vr = nullptr;
++    new_sl.kv_pos = nullptr;
++    m.cur_slot = slot;
++}
++
++void GlmDflash::clear_stage() {
++    Impl& m = *d_;
++    std::lock_guard<std::mutex> lk(m.mu);
++    std::fill(m.st_pos.begin(), m.st_pos.end(), (int64_t) -1);
++    std::fill(m.st_mask.begin(), m.st_mask.end(), 0u);
++}
++
++bool GlmDflash::has_pos(int64_t p) const {
++    const Impl& m = *d_;
++    if (p < 0 || m.ring <= 0 || m.kv_pos_h.empty()) return false;
++    return m.kv_pos_h[(size_t) (p % m.ring)] == p;
++}
+ size_t GlmDflash::bytes() const {
+     const Impl& m = *d_;
+     return m.arena_bytes + m.buf_bytes + (size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
+@@ -1446,6 +1547,55 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
+     return true;
+ }
+ 
++bool GlmDflash::inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream_t s, std::string& err) {
++    Impl& m = *d_;
++    if (n <= 0 || feat_dev == nullptr) return true;
++    const int KE = m.K * m.E, kvd = m.n_kv * kHeadDim;
++    cudaSetDevice(m.dev);
++    if (m.inj_pending && m.is != nullptr) {
++        cudaStreamSynchronize(m.is);
++        m.inj_pending = false;
++    }
++    for (int off = 0; off < n; off += kInjRows) {
++        const int m_n = std::min(kInjRows, n - off);
++        const int64_t pos0 = p0 + off;
++        if (!ck(cudaMemcpyAsync(m.feat, feat_dev + (size_t) off * KE, (size_t) m_n * KE * sizeof(float),
++                                cudaMemcpyDeviceToDevice, s),
++                "inject_feat copy", err))
++            return false;
++        kv_pos_kernel<<<(m_n + 127) / 128, 128, 0, s>>>(pos0, m_n, m.ring, m.kv_pos);
++        gf::quantize_q8_1(m.feat, m.fq, m_n * KE, s);
++        if (!mv_cols({m.fc.w, m.fq, xf_for(m.fc.type, m.feat), m.g, nullptr, 1.0f, m.fc.type, KE, m.E}, m_n, m.q8(KE),
++                     KE, m.E, s)) {
++            err = "glm dflash: fc (inject_feat)";
++            return false;
++        }
++        if (dflash_fused_on() && !dflash_dump_on() && m.E % 256 == 0) {
++            rms_rows_q8_1_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E, (BlkQ8_1*) m.gq);
++        } else {
++            rms_rows_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E);
++            gf::quantize_q8_1(m.gn, m.gq, m_n * m.E, s);
++        }
++        for (int il = 0; il < m.n_layer; ++il) {
++            const auto& Ly = m.L[(size_t) il];
++            if (!mv_cols({Ly.k.w, m.gq, xf_for(Ly.k.type, m.gn), m.kc, nullptr, 1.0f, Ly.k.type, m.E, kvd}, m_n,
++                         m.q8(m.E), m.E, kvd, s) ||
++                !mv_cols({Ly.v.w, m.gq, xf_for(Ly.v.type, m.gn), m.vc, nullptr, 1.0f, Ly.v.type, m.E, kvd}, m_n,
++                         m.q8(m.E), m.E, kvd, s)) {
++                err = "glm dflash: context K / V (inject_feat)";
++                return false;
++            }
++            head_norm_rope_kernel<<<dim3(m.n_kv, m_n), kHeadDim / 2, 0, s>>>(m.kc, m.n_kv, Ly.k_norm, m.eps, pos0,
++                                                                             m.rope_base);
++            const size_t lay = (size_t) il * m.ring * kvd;
++            kv_store_kernel<<<m_n, 256, 0, s>>>(m.kc, m.vc, kvd, pos0, m.ring, m.Kr + lay, m.Vr + lay);
++        }
++        for (int i = 0; i < m_n; ++i) m.kv_pos_h[(size_t) ((pos0 + i) % m.ring)] = pos0 + i;
++    }
++    if (!ck(cudaGetLastError(), "inject_feat", err)) return false;
++    return true;
++}
++
+ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_min, const WSlot& head,
+                             const uint8_t* emb, int emb_type, cudaStream_t s, std::string& err) {
+     Impl& m = *d_;
+@@ -1637,19 +1787,20 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
+         const int hm = jh.approx ? 1 : 0;
+         Impl::DraftGraph* dg = nullptr;
+         for (auto& g : m.graphs) {
+-            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s) {
++            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.Kr == m.Kr && g.s == s) {
+                 dg = &g;
+                 break;
+             }
+         }
+         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+-        if (dg == nullptr && m.graphs.size() < 16 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
++        if (dg == nullptr && m.graphs.size() < 64 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+             cs == cudaStreamCaptureStatusNone) {
+             Impl::DraftGraph cand{};
+             cand.B = B;
+             cand.head_type = head.type;
+             cand.head_mma = hm;
+             cand.head_w = jh.w;
++            cand.Kr = m.Kr;
+             cand.s = s;
+             const auto capture_seg = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
+                 if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+@@ -2150,6 +2301,77 @@ void Glm5Model::dflash_reset() {
+     if (cap_d_) cap_d_->reset();
+ }
+ 
++void Glm5Model::dflash_select_seq(int sq) {
++    if (cap_d_) cap_d_->select_slot(sq);
++}
++
++void Glm5Model::dflash_reset_seq(int sq) {
++    if (cap_d_) {
++        cap_d_->select_slot(sq);
++        cap_d_->reset(0);
++    }
++}
++
++void Glm5Model::dflash_clear_stage() {
++    if (cap_d_) cap_d_->clear_stage();
++}
++
++bool Glm5Model::dflash_seq_has(int sq, int64_t p) const {
++    if (cap_d_ == nullptr) return false;
++    const int prev = cap_d_->cur_slot();
++    cap_d_->select_slot(sq);
++    const bool ok = cap_d_->has_pos(p);
++    if (prev != sq) cap_d_->select_slot(prev);
++    return ok;
++}
++
++bool Glm5Model::dflash_inject_seq(int sq, int64_t lo, int64_t hi, std::string& err) {
++    if (!dflash_ready()) return true;
++    Glm5Model* tail = this;
++    while (tail->split_next_) tail = tail->split_next_.get();
++    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
++        cudaSetDevice(m->dev_);
++        cudaStreamSynchronize(m->fast_->cs);
++    }
++    cudaSetDevice(tail->dev_);
++    cap_d_->select_slot(sq);
++    cudaStream_t ts = cap_d_->stream() != nullptr ? cap_d_->stream() : tail->fast_->cs;
++    return cap_d_->inject(lo, hi, ts, err);
++}
++
++bool Glm5Model::dflash_draft_seq(int sq, int32_t anchor, int64_t n_past, int n_max, float p_min,
++                                 std::vector<int32_t>& out, std::string& err) {
++    out.clear();
++    if (!dflash_ready() || n_max <= 0) return true;
++    Glm5Model* tail = this;
++    while (tail->split_next_) tail = tail->split_next_.get();
++    GlmDflash& D = *cap_d_;
++    cudaSetDevice(tail->dev_);
++    D.select_slot(sq);
++    const WSlot& head = tail->ws_map_.at("output.weight");
++    static const float def_pm = [] {
++        const char* v = getenv("MAYA_GLM_MULTI_DFLASH_PMIN");
++        return v != nullptr && v[0] != '\0' ? std::clamp((float) std::atof(v), 0.0f, 1.0f) : 0.95f;
++    }();
++    const float pm = p_min >= 0.0f ? p_min : def_pm;
++    cudaStream_t s = tail->fast_->cs;
++    std::vector<int32_t> tmp;
++    if (!D.draft(anchor, n_past, D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, tmp, err)) return false;
++    if ((int) tmp.size() > n_max) tmp.resize((size_t) n_max);
++    out = std::move(tmp);
++    return true;
++}
++
++void Glm5Model::dflash_capture_strided(int il, const float* R0, size_t row_stride, int n, float* df_cap,
++                                       cudaStream_t s) {
++    if (cap_d_ == nullptr || df_cap == nullptr || n <= 0 || il >= (int) cap_k_.size() || cap_k_[(size_t) il] < 0)
++        return;
++    const int k = cap_k_[(size_t) il];
++    const int K = cap_d_->K();
++    const int E = g_.n_embd;
++    hc_mean_strided_kernel<<<n, 256, 0, s>>>(R0, row_stride, g_.hc, E, df_cap + (size_t) k * E, (size_t) K * E);
++}
++
+ // The DFlash decode: each round the drafter's block for the last accepted token (up to n_max drafts, or fewer when the
+ // selector's confidence falls below p_min), a verify window of that token and the drafts, its longest right prefix and
+ // the pick after it kept (window_commit) - the same tokens the token-at-a-time loop produces for the same samples -
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index ae6634a5..87cbc1f2 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -1319,7 +1319,7 @@ bool Glm5Model::fast_setup(std::string& err) {
+         // pool takes the card.
+         if (glmfast::group_experts_on() && rows_ != nullptr) {
+             const bool win_route = glmfast::rows_win_route_on();
+-            const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
++            const int mm = mtpw_ != nullptr ? rows_max() : (multi_mtp_setting() > 0 ? multi_mtp_cap() : 0);
+             const int R_base = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
+             const int RT = std::max(R_base, mm);
+             const int R = win_route ? std::min<int>(gf::kMaxMvNt, std::max(R_base, mm)) : R_base;
+diff --git a/src/core/glm_model.cu b/src/core/glm_model.cu
+index fee3a8b1..cffe2278 100644
+--- a/src/core/glm_model.cu
++++ b/src/core/glm_model.cu
+@@ -3914,6 +3914,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
+             std::fprintf(stderr, "glm dflash: the draft needs the fast path (MAYA_GLM_SLOW is set) - drafting off\n");
+         else if (!dflash_load(dflash_path_, dev_, err))
+             return false;
++        else if (!seq_.empty() && l0_ == 0 && l1_ == g_.n_layers && n_parts_ == 1 && multi_dflash_setting() > 0 &&
++                 glm_rows_ok(g_.arch)) {
++            if (!dflash_->ensure_slots(seq_count(), err) || !mtpw_alloc_dflash(err)) return false;
++        }
+     }
+     if (fast_mode_ && !fast_setup(err)) return false;
+     reset();
+diff --git a/src/core/glm_mtp_rows.cu b/src/core/glm_mtp_rows.cu
+index 11c63523..b5a018ce 100644
+--- a/src/core/glm_mtp_rows.cu
++++ b/src/core/glm_mtp_rows.cu
+@@ -33,6 +33,7 @@
+ // NextN cache rows' embeddings (last part); on the last part the rows' trunk hidden states and a draft chain's state.
+ #include "glm_rows_state.hpp"
+ 
++#include "maya/core/glm_dflash.hpp"
+ #include "maya/core/mtp_rows.hpp"
+ #include "maya/core/glm_maya_sync.hpp"   // glm-dsa: glm_rows_ok (these rows are Flash kernels)
+ #include "maya/kernels/sampler.hpp"
+@@ -96,6 +97,13 @@ struct Glm5Model::MtpRows {
+     std::vector<int32_t> d_tok, d_out;
+     cudaEvent_t ev_draft = nullptr;
+     bool d_pending = false;
++    // multi-slot DFlash mode (MAYA_GLM_MULTI_DFLASH): pooled backup/kin for up to bak_n active conversations + df_cap
++    bool dflash_mode = false;
++    int bak_n = 0;
++    std::vector<float*> bak_pool;    // bak_pool[0] aliases kda_bak_ (not freed here); bak_pool[1..bak_n-1] owned
++    std::vector<float*> kin_pool;    // bak_n records (owned)
++    std::vector<int> slot_of;        // seq -> pool slot [0, bak_n) in the active group
++    float* df_cap = nullptr;         // rows_max() x K x n_embd device capture buffer
+ };
+ 
+ int Glm5Model::multi_mtp_setting() {
+@@ -114,6 +122,30 @@ int Glm5Model::multi_mtp_cap() {
+     return v;
+ }
+ 
++int Glm5Model::multi_dflash_setting() {
++    static const int v = [] {
++        const char* e = getenv("MAYA_GLM_MULTI_DFLASH");
++        return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : 1;
++    }();
++    return v;
++}
++
++int Glm5Model::multi_dflash_max() {
++    static const int v = [] {
++        const char* e = getenv("MAYA_GLM_MULTI_DFLASH_MAX");
++        return e != nullptr ? std::clamp(std::atoi(e), 0, 8) : 4;
++    }();
++    return v;
++}
++
++int Glm5Model::multi_dflash_cap() {
++    static const int v = [] {
++        const char* e = getenv("MAYA_GLM_MULTI_DFLASH_CAP");
++        return e != nullptr ? std::clamp(std::atoi(e), 8, gf::kMaxMvNt) : gf::kMaxMvNt;
++    }();
++    return v;
++}
++
+ int Glm5Model::mtpw_window() const { return mtpw_ != nullptr ? mtpw_->W : 1; }
+ 
+ size_t Glm5Model::mtpw_kin_offset(int il) const {
+@@ -222,6 +254,94 @@ bool Glm5Model::mtpw_alloc(std::string& err) {
+     return true;
+ }
+ 
++bool Glm5Model::mtpw_alloc_dflash(std::string& err) {
++    if (mtpw_ != nullptr || dflash_ == nullptr || seq_.empty() || multi_dflash_setting() <= 0 || n_parts_ != 1)
++        return true;
++    if (!glm_rows_ok(g_.arch)) return true;
++    const Glm5Geometry& g = g_;
++    auto* M = new MtpRows();
++    mtpw_ = M;
++    M->dflash_mode = true;
++    M->W = std::min(dflash_->block(), std::min(kWinMax, rows_max()));
++    M->n_seq = seq_count();
++    M->bak_n = std::min(M->n_seq, std::max(2, multi_dflash_max()));
++    const int n = M->n_seq;
++    const size_t DI = (size_t) g.d_inner(), E = (size_t) g.n_embd, hcE = (size_t) g.hc * E;
++    M->kin_of.assign((size_t) g.n_layers + 1, -1);
++    for (int il = l0_; il < l1_; ++il)
++        if (g.is_recr(il)) M->kin_of[(size_t) il] = M->n_kda++;
++    M->kin_layer = (size_t) M->W * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
++    M->run = DI * (size_t) g.kda_head_dim + 3 * DI * (size_t) (g.d_conv - 1);
++    cudaSetDevice(dev_);
++    uint64_t dev_bytes = 0, pin_bytes = 0;
++    const auto dmalloc = [&](void** p, size_t b) {
++        if (cudaMalloc(p, b) != cudaSuccess) {
++            cudaGetLastError();
++            *p = nullptr;
++            return false;
++        }
++        dev_bytes += b;
++        return true;
++    };
++    const auto hmalloc = [&](void** p, size_t b) {
++        if (cudaHostAlloc(p, b, cudaHostAllocPortable) != cudaSuccess) {
++            cudaGetLastError();
++            *p = nullptr;
++            return false;
++        }
++        pin_bytes += b;
++        return true;
++    };
++    const auto fail = [&](const std::string& what) {
++        err = "glm multi dflash: " + what + " did not allocate on CUDA" + std::to_string(dev_);
++        return false;
++    };
++    M->kin.assign((size_t) n, nullptr);
++    M->own_bak.assign((size_t) n, 0);
++    M->emb_h.assign((size_t) n, nullptr);
++    M->hop_h.assign((size_t) n, nullptr);
++    M->ev_hop.assign((size_t) n, nullptr);
++    M->tok_h.assign((size_t) n, nullptr);
++    M->ev_done.assign((size_t) n, nullptr);
++    M->cemb_h.assign((size_t) n, nullptr);
++    M->demb_h.assign((size_t) n, nullptr);
++    M->hx.assign((size_t) n, nullptr);
++    M->dh.assign((size_t) n, nullptr);
++    M->p0.assign((size_t) n, 0);
++    M->cnt.assign((size_t) n, 0);
++    M->slot_of.assign((size_t) n, -1);
++    M->bak_pool.assign((size_t) M->bak_n, nullptr);
++    M->kin_pool.assign((size_t) M->bak_n, nullptr);
++    const size_t bak_bytes = (size_t) M->n_kda * M->run * sizeof(float);
++    for (int s = 0; s < M->bak_n; ++s) {
++        if (bak_bytes > 0) {
++            if (s == 0) {
++                if (kda_bak_ == nullptr && !dmalloc((void**) &kda_bak_, bak_bytes))
++                    return fail("kda_bak slot 0");
++                M->bak_pool[0] = kda_bak_;
++            } else if (!dmalloc((void**) &M->bak_pool[(size_t) s], bak_bytes)) {
++                return fail("kda_bak pool slot " + std::to_string(s));
++            }
++        }
++        if (M->n_kda > 0 && !dmalloc((void**) &M->kin_pool[(size_t) s], (size_t) M->n_kda * M->kin_layer * sizeof(float)))
++            return fail("kda kin pool slot " + std::to_string(s));
++    }
++    for (int s = 0; s < n; ++s) {
++        if (!hmalloc((void**) &M->emb_h[(size_t) s], (size_t) M->W * E * sizeof(float)) ||
++            !hmalloc((void**) &M->tok_h[(size_t) s], (size_t) M->W * sizeof(int)) ||
++            cudaEventCreateWithFlags(&M->ev_done[(size_t) s], cudaEventDisableTiming) != cudaSuccess)
++            return fail("pinned rows for sequence " + std::to_string(s));
++    }
++    if (!dmalloc((void**) &M->res, (size_t) rows_max() * 2 * hcE * sizeof(float))) return fail("the rows' residuals");
++    if (!dmalloc((void**) &M->df_cap, (size_t) rows_max() * (size_t) dflash_->K() * E * sizeof(float)))
++        return fail("dflash capture rows");
++    std::fprintf(stderr, "glm multi dflash: CUDA%d windows of up to %d rows (%d drafts), %d backup slots for %d "
++                         "conversations, %d rows a group: %.0f MB VRAM, %.1f MB pinned\n",
++                 dev_, M->W, M->W - 1, M->bak_n, n, rows_max(), (double) dev_bytes / 1048576.0,
++                 (double) pin_bytes / 1048576.0);
++    return true;
++}
++
+ bool Glm5Model::mtpw_setup(std::string& err) {
+     if (mtpw_ == nullptr) return true;
+     FastState* F = fast_;
+@@ -256,6 +376,11 @@ void Glm5Model::mtpw_destroy() {
+         for (float* p : {M->hx[(size_t) s], M->dh[(size_t) s]})
+             if (p) cudaFree(p);
+     }
++    for (int s = 1; s < (int) M->bak_pool.size(); ++s)
++        if (M->bak_pool[(size_t) s]) cudaFree(M->bak_pool[(size_t) s]);
++    for (float* p : M->kin_pool)
++        if (p) cudaFree(p);
++    if (M->df_cap) cudaFree(M->df_cap);
+     if (M->res) cudaFree(M->res);
+     for (void* p : {(void*) M->demb, (void*) M->mh, (void*) M->catq})
+         if (p) cudaFree(p);
+@@ -275,6 +400,10 @@ bool Glm5Model::mtpw_ok() const {
+     return last->mtp_il_ >= 0 && last->fast_->mtpc.cap > 0 && last->fast_->mtp_tok != nullptr;
+ }
+ 
++bool Glm5Model::mtpw_dflash_ok() const {
++    return n_parts_ == 1 && !seq_.empty() && mtpw_ != nullptr && mtpw_->dflash_mode && dflash_ready() && rows_ok();
++}
++
+ // a group's window rows on this part: conversation i's rows counts[i] in a row, at its positions p .. p + counts[i] - 1,
+ // each row with its own residual pair; the rows of a window of more than one keep their KDA inputs
+ bool Glm5Model::rows_bind_win(const int* seqs, const int* counts, int n, RowSeq* rw, std::string& err) {
+@@ -299,6 +428,11 @@ bool Glm5Model::rows_bind_win(const int* seqs, const int* counts, int n, RowSeq*
+             err = "glm multi mtp: the context of sequence " + std::to_string(seqs[c]) + " is full";
+             return false;
+         }
++        if (M->dflash_mode && c >= M->bak_n) {
++            err = "glm multi dflash: group size " + std::to_string(n) + " exceeds pool slots " + std::to_string(M->bak_n);
++            return false;
++        }
++        if (M->dflash_mode) M->slot_of[(size_t) seqs[c]] = c;
+         for (int t = 0; t < k; ++t, ++row) {
+             RowSeq& r = rw[row];
+             r = base[c];
+@@ -312,7 +446,7 @@ bool Glm5Model::rows_bind_win(const int* seqs, const int* counts, int n, RowSeq*
+             r.res = M->res + (size_t) row * 2 * (size_t) hcE;
+             r.Rc = r.res;
+             r.Ro = r.res + hcE;
+-            r.kin = k > 1 ? M->kin[(size_t) seqs[c]] : nullptr;
++            r.kin = k > 1 ? (M->dflash_mode ? M->kin_pool[(size_t) c] : M->kin[(size_t) seqs[c]]) : nullptr;
+             r.kin_t = t;
+         }
+     }
+@@ -348,7 +482,7 @@ bool Glm5Model::mtpw_part(const int* seqs, const int* counts, int n, const int32
+         M->p0[(size_t) sq] = rw[row].p;
+         M->cnt[(size_t) sq] = counts[c];
+         if (counts[c] < 2 || M->n_kda == 0) continue;
+-        float* bak = sq == cur_seq_ ? kda_bak_ : seq_[(size_t) sq].kda_bak;
++        float* bak = M->dflash_mode ? M->bak_pool[(size_t) c] : (sq == cur_seq_ ? kda_bak_ : seq_[(size_t) sq].kda_bak);
+         if (bak == nullptr) {
+             err = "glm multi mtp: no recurrent-state copy for sequence " + std::to_string(sq);
+             return false;
+@@ -390,7 +524,7 @@ bool Glm5Model::mtpw_part(const int* seqs, const int* counts, int n, const int32
+                                 cudaMemcpyHostToDevice, s);
+         }
+     }
+-    if (!rows_layers(rw, nr, err)) return false;
++    if (!rows_layers(rw, nr, err, M->dflash_mode ? M->df_cap : nullptr)) return false;
+     if (!last) {
+         // ---- the residual rows to the next part, through this conversation's pinned hop rows: one event a row
+         // (rows_bind_win put the row order in), so the next part's threads take a row as soon as it lands
+@@ -427,8 +561,9 @@ bool Glm5Model::mtpw_part(const int* seqs, const int* counts, int n, const int32
+             const int sq = seqs[c];
+             cudaMemcpyAsync(M->tok_h[(size_t) sq], S->tok + row, (size_t) counts[c] * sizeof(int),
+                             cudaMemcpyDeviceToHost, s);
+-            cudaMemcpyAsync(M->hx[(size_t) sq], row_at(S->head_x, E, row), (size_t) counts[c] * E * sizeof(float),
+-                            cudaMemcpyDeviceToDevice, s);
++            if (!M->dflash_mode)
++                cudaMemcpyAsync(M->hx[(size_t) sq], row_at(S->head_x, E, row), (size_t) counts[c] * E * sizeof(float),
++                                cudaMemcpyDeviceToDevice, s);
+             cudaEventRecord(M->ev_done[(size_t) sq], s);
+         }
+     }
+@@ -483,7 +618,7 @@ struct RowsCrew {
+ // the per-row hop events (device-side ordering), and the workers' stage tags only gate the events' capture.  The host
+ // keeps the picks/commit/drafts; the workers' errors surface at win_back rows_crew_wait.
+ bool Glm5Model::mtpw_front(const int* seqs, const int* counts, int n, const int32_t* tokens, std::string& err) {
+-    if (!mtpw_ok()) {
++    if (!mtpw_ok() && !mtpw_dflash_ok()) {
+         err = "glm multi mtp: not set up (MAYA_GLM_MULTI_MTP with --parallel, the NextN block loaded)";
+         return false;
+     }
+@@ -722,8 +857,9 @@ bool Glm5Model::mtpw_commit_part(const int* seqs, const int* counts, const int*
+         float* state = sq == cur_seq_ ? state_ : seq_[(size_t) sq].state;
+         const std::vector<int64_t>& kda_S = sq == cur_seq_ ? kda_S_ : seq_[(size_t) sq].kda_S;
+         if (keep[c] < counts[c] && !layers.empty()) {
+-            float* bak = sq == cur_seq_ ? kda_bak_ : seq_[(size_t) sq].kda_bak;
+-            float* kin = M->kin[(size_t) sq];
++            const int sl = M->dflash_mode ? M->slot_of[(size_t) sq] : sq;
++            float* bak = M->dflash_mode ? M->bak_pool[(size_t) sl] : (sq == cur_seq_ ? kda_bak_ : seq_[(size_t) sq].kda_bak);
++            float* kin = M->dflash_mode ? M->kin_pool[(size_t) sl] : M->kin[(size_t) sq];
+             // the kept rows replayed onto the copy (the states before the window) through up to kKdaLayers layers at
+             // once - each layer's arithmetic the forward pass's per-row kernels' - then the copy back to the live
+             // states (win_commit_part's batched replay)
+@@ -1131,4 +1267,46 @@ bool Glm5Model::mtpw_draft_take(int32_t* out, std::string& err) {
+     return true;
+ }
+ 
++bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts, const int* keep, int n,
++                                             const int32_t* last, const int* nd, const uint8_t* valid, float p_min,
++                                             int stride, int32_t* out, std::string& err) {
++    if (!mtpw_dflash_ok()) return true;
++    MtpRows* M = mtpw_;
++    GlmDflash& D = *cap_d_;
++    const int K = D.K(), E = g_.n_embd;
++    const WSlot& head = ws_map_.at("output.weight");
++    static const float def_pm = [] {
++        const char* v = getenv("MAYA_GLM_MULTI_DFLASH_PMIN");
++        return v != nullptr && v[0] != '\0' ? std::clamp((float) std::atof(v), 0.0f, 1.0f) : 0.95f;
++    }();
++    const float pm = p_min >= 0.0f ? p_min : def_pm;
++    cudaSetDevice(dev_);
++    cudaStream_t s = fast_->cs;
++    for (int i = 0; i < n * stride; ++i) out[i] = -1;
++    std::vector<int32_t> tmp;
++    for (int c = 0, row = 0; c < n; row += counts[c], ++c) {
++        const int sq = seqs[c];
++        spec_steps_ += (uint64_t) (counts[c] - 1);
++        spec_hits_ += (uint64_t) (keep[c] - 1);
++        D.select_slot(sq);
++        const int64_t p0 = M->p0[(size_t) sq];
++        if (!valid[c]) {
++            // Re-seed this slot cleanly from newly decoded rows so conversations returning from c>4 or snapshot load
++            // resume DFlash drafting immediately on the next step without stale foreign KV entries.
++            D.reset(0);
++        }
++        if (keep[c] > 0) {
++            if (!D.inject_feat(M->df_cap + (size_t) row * (size_t) K * E, p0, keep[c], s, err)) return false;
++        }
++        if (nd[c] > 0) {
++            tmp.clear();
++            if (!D.draft(last[c], p0 + keep[c], D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, tmp, err))
++                return false;
++            const int take = std::min({(int) tmp.size(), nd[c], stride});
++            for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
++        }
++    }
++    return true;
++}
++
+ }  // namespace maya::core
+diff --git a/src/core/glm_multi.cu b/src/core/glm_multi.cu
+index 1bdc1275..20581e2c 100644
+--- a/src/core/glm_multi.cu
++++ b/src/core/glm_multi.cu
+@@ -29,7 +29,7 @@ void Glm5Model::seq_bind(int s) {
+     o.snap = snap_;
+     o.snap_pool = snap_pool_;
+     o.snap_pos = snap_pos_;
+-    if (mtpw_ != nullptr) o.kda_bak = kda_bak_;
++    if (mtpw_ != nullptr && multi_mtp_setting() > 0) o.kda_bak = kda_bak_;
+     o.last_tok = last_tok_;
+     o.img_pos = std::move(img_pos_);
+     o.img_rows = std::move(img_rows_);
+@@ -50,7 +50,7 @@ void Glm5Model::seq_bind(int s) {
+     snap_ = n.snap;
+     snap_pool_ = n.snap_pool;
+     snap_pos_ = n.snap_pos;
+-    if (mtpw_ != nullptr) kda_bak_ = n.kda_bak;
++    if (mtpw_ != nullptr && multi_mtp_setting() > 0) kda_bak_ = n.kda_bak;
+     kda_bak_cur_ = false;
+     last_tok_ = n.last_tok;
+     img_pos_ = std::move(n.img_pos);
+diff --git a/src/core/glm_rows.cu b/src/core/glm_rows.cu
+index 6b056df1..a9eabe81 100644
+--- a/src/core/glm_rows.cu
++++ b/src/core/glm_rows.cu
+@@ -73,8 +73,13 @@ bool rows_attn_on() {   // MAYA_GLM_ROWS_ATTN=1 (off by default)
+ }
+ }  // namespace
+ 
+-// 8 rows (one a conversation); with MAYA_GLM_MULTI_MTP a group's verify windows, multi_mtp_cap() rows
+-int Glm5Model::rows_max() { return multi_mtp_setting() > 0 ? multi_mtp_cap() : 8; }
++// 8 rows (one a conversation); with MAYA_GLM_MULTI_MTP or MAYA_GLM_MULTI_DFLASH a group's verify windows
++int Glm5Model::rows_max() {
++    if (multi_mtp_setting() > 0) return multi_mtp_cap();
++    const char* df = getenv("MAYA_GLM_DFLASH");
++    if (df != nullptr && df[0] != '\0' && multi_dflash_setting() > 0) return multi_dflash_cap();
++    return 8;
++}
+ 
+ int Glm5Model::split_rows_setting() {
+     const char* v = getenv("MAYA_GLM_SPLIT_ROWS");
+@@ -284,7 +289,7 @@ bool Glm5Model::rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::
+     return true;
+ }
+ 
+-bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
++bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) {
+     FastState* F = fast_;
+     RowsState* S = rows_;
+     const Glm5Geometry& g = g_;
+@@ -351,6 +356,10 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
+             if (il != l0_) std::swap(rw[i].Rc, rw[i].Ro);
+         }
+         if (batch) gf::hc_rows(hb, n, s);
++        if (df_cap != nullptr && cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0) {
++            const size_t r_stride = n > 1 ? (size_t) (rw[1].Rc - rw[0].Rc) : 0;
++            dflash_capture_strided(il, rw[0].Rc, r_stride, n, df_cap, s);
++        }
+ 
+         if (Ly.recr) {
+             gf::MvJob j[6];
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 17ac559d..978528d2 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -2601,11 +2601,14 @@ static int glm_pack_generate(const Options& o) {
+         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
+                              "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
+                      maya::core::Glm5Model::rows_max());
++    const bool dflash_rows = multi && model.mtpw_dflash_ok();
++    const int dflash_max_run = maya::core::Glm5Model::multi_dflash_max();
+     static const bool multi_dflash_c1 = env_num("MAYA_GLM_MULTI_DFLASH_C1", 1) != 0;
+     if (multi && model.dflash_ready())
+         std::fprintf(stderr, "glm dflash: %s with MAYA_GLM_SEQS=%d (without the MTP block, which --dflash leaves unloaded)\n",
+-                     multi_dflash_c1 ? "used when 1 conversation is active (MAYA_GLM_MULTI_DFLASH_C1=1); batched rows when 2+ run"
+-                                     : "not used (MAYA_GLM_MULTI_DFLASH_C1=0) - the several-conversation scheduler decodes without it",
++                     dflash_rows ? "multi-slot enabled (c=1 decode_dflash, c=2..max batched mtpw DFlash)"
++                                 : (multi_dflash_c1 ? "used when 1 conversation is active (MAYA_GLM_MULTI_DFLASH_C1=1); batched rows when 2+ run"
++                                                    : "not used (MAYA_GLM_MULTI_DFLASH_C1=0) - the several-conversation scheduler decodes without it"),
+                      model.seq_count());
+     struct Ctx {   // a context's driver-side state while another one is bound (the bound one's is in the globals)
+         std::vector<int32_t> snap_tokens;
+@@ -2931,12 +2934,17 @@ static int glm_pack_generate(const Options& o) {
+         const double t_picks = trace ? std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t_round0).count() : 0.0;
+         std::vector<int> keep((size_t) n, 1), nd((size_t) n, 0);
++        std::vector<uint8_t> df_valid((size_t) n, 0);
+         std::vector<int32_t> written, last((size_t) n, -1);
+         std::vector<char> ended((size_t) n, 0);
+-        const int D = maya::core::Glm5Model::multi_mtp_setting();
++        const int D = dflash_rows
++                          ? std::max(1, std::min(model.mtpw_window() - 1,
++                                                 maya::core::Glm5Model::rows_max() / std::max(1, n) - 1))
++                          : maya::core::Glm5Model::multi_mtp_setting();
+         for (int i = 0, row = 0; i < n; row += w.counts[(size_t) i], ++i) {
+             Gen& g = *w.g[(size_t) i];
+             g.inflight = false;
++            df_valid[(size_t) i] = g.dflash_valid ? 1 : 0;
+             std::vector<int32_t> wr;
+             keep[(size_t) i] = maya::core::mtp_accept(
+                 w.toks.data() + row, picks.data() + row, w.counts[(size_t) i],
+@@ -2979,10 +2987,26 @@ static int glm_pack_generate(const Options& o) {
+         if (!model.mtpw_commit(w.seqs.data(), w.counts.data(), keep.data(), n, err)) return false;
+         const double t_commit = trace ? std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - t_round0).count() : 0.0;
+-        if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
+-            return false;
+-        if (!wflight.empty() && !win_back(wflight.front())) return false;
+-        {
++        if (dflash_rows) {
++            const int stride = std::max(1, D);
++            const float p_min_df = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
++            std::vector<int32_t> out((size_t) n * (size_t) stride, -1);
++            if (!model.mtpw_dflash_inject_and_draft(w.seqs.data(), w.counts.data(), keep.data(), n, last.data(),
++                                                    nd.data(), df_valid.data(), p_min_df, stride, out.data(), err))
++                return false;
++            for (int i = 0; i < n; ++i) {
++                Gen& g = *w.g[(size_t) i];
++                if (ended[(size_t) i]) continue;
++                g.dflash_valid = true;
++                for (int j = 0; j < stride && out[(size_t) i * (size_t) stride + (size_t) j] >= 0; ++j)
++                    g.drafts.push_back(out[(size_t) i * (size_t) stride + (size_t) j]);
++                g.draft_at = model.seq_pos(g.ctx);
++                g.draft_tok = g.pending;
++            }
++        } else {
++            if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
++                return false;
++            if (!wflight.empty() && !win_back(wflight.front())) return false;
+             std::vector<int32_t> out((size_t) n * (size_t) std::max(1, D), -1);
+             if (!model.mtpw_draft_take(out.data(), err)) return false;
+             for (int i = 0; i < n; ++i) {
+@@ -3028,7 +3052,7 @@ static int glm_pack_generate(const Options& o) {
+         for (auto& gp : gens) {
+             Gen& g = *gp;
+             if (!g.ready || g.done) continue;
+-            if (gens.size() > 1) {
++            if (!dflash_rows && gens.size() > 1) {
+                 g.dflash_valid = false;
+                 dflash_ctx = -1;
+             }
+@@ -3201,7 +3225,10 @@ static int glm_pack_generate(const Options& o) {
+         }
+         gap_failed = false;
+         bind_ctx(best);
+-        if (model.dflash_ready() && dflash_ctx != best) {
++        if (dflash_rows) {
++            model.dflash_select_seq(best);
++            model.dflash_clear_stage();
++        } else if (model.dflash_ready() && dflash_ctx != best) {
+             model.dflash_reset();
+             dflash_ctx = best;
+             for (auto& gp : gens) gp->dflash_valid = false;
+@@ -3302,7 +3329,18 @@ static int glm_pack_generate(const Options& o) {
+             return;
+         }
+         g->ready = true;
+-        g->dflash_valid = model.dflash_ready() && dflash_ctx == g->ctx && gens.empty();
++        if (dflash_rows) {
++            const int64_t p_end = model.seq_pos(best);
++            if (!model.dflash_inject_seq(best, 0, p_end, err)) {
++                multi_fail(err);
++                return;
++            }
++            // If load_state restored a cached prefix, its dflash_reset() already cleared stale foreign entries and
++            // prep_prompt captured the newly forwarded tail token(s); allow immediate DFlash drafting.
++            g->dflash_valid = p_end > 0 && model.dflash_seq_has(best, p_end - 1);
++        } else {
++            g->dflash_valid = model.dflash_ready() && dflash_ctx == g->ctx && gens.empty();
++        }
+         gens.push_back(std::move(g));
+         if (gens.size() > 1 && !resolve_ready()) multi_fail(err);   // the others decode: its first token now
+         if (!deferred_pauses.empty() && gens.size() > 1) flush_pauses();   // (its first token taken: the tail is free)
+@@ -3359,6 +3397,10 @@ static int glm_pack_generate(const Options& o) {
+             model.dflash_ready() && only->dflash_valid) {
+             Gen& g = *only;
+             bind_ctx(g.ctx);
++            if (dflash_rows) {
++                model.dflash_select_seq(g.ctx);
++                model.dflash_clear_stage();
++            }
+             if (g.pending >= 0) {
+                 if (!model.forward({g.pending}, lg, err)) {
+                     multi_fail(err);
+@@ -3405,7 +3447,7 @@ static int glm_pack_generate(const Options& o) {
+             }
+             if (interrupted) {
+                 g.pending = last;
+-                g.dflash_valid = false;
++                if (!dflash_rows) g.dflash_valid = false;
+             } else {
+                 gen_finish(g);
+             }
+@@ -3518,7 +3560,9 @@ static int glm_pack_generate(const Options& o) {
+         static const int mtp_max = (int) env_num("MAYA_GLM_MULTI_MTP_MAX", 4);
+         int n_run = 0;
+         for (auto& gp : gens) n_run += !gp->done;
+-        const bool use_win = mtp_rows && (mtp_max <= 0 || n_run <= mtp_max);
++        const bool use_df_win =
++            dflash_rows && multi_spec && !step_no_spec && n_run >= 2 && (dflash_max_run <= 0 || n_run <= dflash_max_run);
++        const bool use_win = (mtp_rows && (mtp_max <= 0 || n_run <= mtp_max)) || use_df_win;
+         if ((use_win && !flight.empty()) || (!use_win && !wflight.empty())) {
+             if (!multi_drain()) {
+                 multi_fail(err);
+@@ -3543,6 +3587,30 @@ static int glm_pack_generate(const Options& o) {
+             for (const int gs : sizes) {
+                 WinGroup w;
+                 for (int j = 0; j < gs && at < rdy.size(); ++j) w.g.push_back(rdy[at++]);
++                if (use_df_win && !w.g.empty()) {
++                    const int n_wg = (int) w.g.size();
++                    const int df_d_max = std::max(1, std::min(model.mtpw_window() - 1,
++                                                              maya::core::Glm5Model::rows_max() / std::max(1, n_wg) - 1));
++                    const float p_min_df = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
++                    for (Gen* gp : w.g) {
++                        const int64_t pos = model.seq_pos(gp->ctx);
++                        if (gp->dflash_valid && (gp->draft_at != pos || gp->draft_tok != gp->pending)) {
++                            const int room = (int) std::max<int64_t>(
++                                0, std::min<int64_t>({(int64_t) df_d_max, gp->max_new - gp->produced - 1,
++                                                      model.seq_max_ctx(gp->ctx) - 2 - pos}));
++                            gp->drafts.clear();
++                            if (room > 0) {
++                                if (!model.dflash_draft_seq(gp->ctx, gp->pending, pos, room, p_min_df, gp->drafts,
++                                                            err)) {
++                                    multi_fail(err);
++                                    return;
++                                }
++                            }
++                            gp->draft_at = pos;
++                            gp->draft_tok = gp->pending;
++                        }
++                    }
++                }
+                 for (Gen* gp : w.g) {
+                     const int64_t pos = model.seq_pos(gp->ctx);
+                     const int d = gp->draft_at == pos && gp->draft_tok == gp->pending ? (int) gp->drafts.size() : 0;
+-- 
+2.56.1
+

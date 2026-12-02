@@ -1,7 +1,7 @@
 From 8b62736c7a3569f3d91261d59c5c88939222b883 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 02:53:22 +0000
-Subject: [PATCH 22/39] hc: H41a gate PARW Pass 1 to T>=6 while keeping batched
+Subject: [PATCH 22/72] hc: H41a gate PARW Pass 1 to T>=6 while keeping batched
  Pass 2 for all T
 
 ---

@@ -1,0 +1,96 @@
+From f8a2da698c15426ef96e89092dd8bd51a4281c14 Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Wed, 2 Dec 2026 00:05:46 +0000
+Subject: [PATCH 54/72] glm rows: default balanced PCIe/CPU routing (25%, cap
+ 8) for multi-row concurrency
+
+---
+ include/maya/kernels/glm_fast.hpp |  4 ++++
+ src/core/glm_rows.cu              | 22 +++++++++++++++++++---
+ src/kernels/cuda/glm_fast.cu      |  8 ++++----
+ 3 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/include/maya/kernels/glm_fast.hpp b/include/maya/kernels/glm_fast.hpp
+index e0bcef02..2b1eb356 100644
+--- a/include/maya/kernels/glm_fast.hpp
++++ b/include/maya/kernels/glm_fast.hpp
+@@ -542,6 +542,10 @@ struct MoeRouteWin {
+     bool reset_scr = false;
+     int t0 = 0, T = 0;
+     unsigned int* parx_done = nullptr;          // device uint scratch (zero-init) for overlapped rq->x copy
++    int pcie_cap = -1;                          // <0: use MAYA_GLM_WIN_PCIE_* env defaults
++    int pcie_pct = -1;
++    int pcie_promo_only = -1;
++    int pcie_scratch_min_freq = -1;
+ };
+ void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
+ 
+diff --git a/src/core/glm_rows.cu b/src/core/glm_rows.cu
+index a9eabe81..24682462 100644
+--- a/src/core/glm_rows.cu
++++ b/src/core/glm_rows.cu
+@@ -756,8 +756,20 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
+         return v != nullptr && std::atoi(v) != 0;
+     }();
+     static const int pcie_cap_env = [] {
+-        const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
+-        return v != nullptr ? std::atoi(v) : 2;
++        const char* v = getenv("MAYA_GLM_ROWS_PCIE_CAP");
++        return v != nullptr ? std::atoi(v) : 8;
++    }();
++    static const int pcie_pct_env = [] {
++        const char* v = getenv("MAYA_GLM_ROWS_PCIE_PCT");
++        return v != nullptr ? std::atoi(v) : 25;
++    }();
++    static const int pcie_promo_only_env = [] {
++        const char* v = getenv("MAYA_GLM_ROWS_PCIE_PROMO_ONLY");
++        return v != nullptr ? std::atoi(v) : 0;
++    }();
++    static const int pcie_scratch_min_freq_env = [] {
++        const char* v = getenv("MAYA_GLM_ROWS_PCIE_SCRATCH_MIN_FREQ");
++        return v != nullptr ? std::atoi(v) : 1;
+     }();
+     bool overlap_fetch = false;
+     bool global_route_now = false;
+@@ -849,6 +861,10 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
+         rw.t0 = 0;
+         rw.T = n;
+         rw.parx_done = W.scr + 12;
++        rw.pcie_cap = pcie_cap_env;
++        rw.pcie_pct = pcie_pct_env;
++        rw.pcie_promo_only = pcie_promo_only_env;
++        rw.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
+         gf::moe_route_win(rw, s);
+         F->expected += n;
+         if (!empty && !win_all_cpu_now) {
+@@ -980,7 +996,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
+             xa.grp_start = W.grp_start2;
+             xa.grp_ent = W.grp_ent2;
+             xa.n_groups = W.n_groups2;
+-            xa.max_groups = (global_route_now && pcie_cap_env > 0) ? pcie_cap_env : 0;
++            xa.max_groups = (global_route_now && pcie_cap_env > 0) ? std::min(pcie_cap_env, 16) : 0;
+             xa.do_experts = true;
+             xa.do_combine = true;
+             if (!x3::win_experts(xa, s)) {
+diff --git a/src/kernels/cuda/glm_fast.cu b/src/kernels/cuda/glm_fast.cu
+index 6f3dfd0f..02b48bfe 100644
+--- a/src/kernels/cuda/glm_fast.cu
++++ b/src/kernels/cuda/glm_fast.cu
+@@ -9062,10 +9062,10 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
+     a.rank_sel = rank_on && in.n_expert % 32 == 0 && in.n_expert <= ROUTE_THREADS && in.k <= 8 ? 1 : 0;
+     a.sh_blocks = sh_blocks;
+     a.global_route = (global_route_on && a.cpu_plan != 0ull && a.skip_from > 0 && in.T > 1) ? 1 : 0;
+-    a.pcie_cap = pcie_cap_env;
+-    a.pcie_promo_only = pcie_promo_only_env;
+-    a.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
+-    a.pcie_pct = pcie_pct_env;
++    a.pcie_cap = in.pcie_cap >= 0 ? in.pcie_cap : pcie_cap_env;
++    a.pcie_promo_only = in.pcie_promo_only >= 0 ? in.pcie_promo_only : pcie_promo_only_env;
++    a.pcie_scratch_min_freq = in.pcie_scratch_min_freq >= 0 ? in.pcie_scratch_min_freq : pcie_scratch_min_freq_env;
++    a.pcie_pct = in.pcie_pct >= 0 ? in.pcie_pct : pcie_pct_env;
+     static const int parx_env = [] {
+         const char* v = getenv("MAYA_GLM_WIN_ROUTE_PARX");
+         return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+-- 
+2.56.1
+

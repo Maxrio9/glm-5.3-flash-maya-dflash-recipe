@@ -1,7 +1,7 @@
 From d4d244b9ca813e2c75c4e36b3a5280ef0b8e12be Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 23:06:09 +0000
-Subject: [PATCH 15/39] hc: H29 AVX-512 win_cpu_merged combine (vmulps+vaddps)
+Subject: [PATCH 15/72] hc: H29 AVX-512 win_cpu_merged combine (vmulps+vaddps)
  + opt-in MAYA_GLM_CPU_PIN_1S
 
 ---

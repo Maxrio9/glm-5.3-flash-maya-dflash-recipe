@@ -1,7 +1,7 @@
 From 60096282cf10f1ea3f8f8bfc8dba85770b336388 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 05:19:49 +0000
-Subject: [PATCH 30/39] hc: H50a streaming T=1 moe_fetch, ram_resident moe_wait
+Subject: [PATCH 30/72] hc: H50a streaming T=1 moe_fetch, ram_resident moe_wait
  skip, zero-spill moe_down, and kda_rec barrier cut
 
 ---

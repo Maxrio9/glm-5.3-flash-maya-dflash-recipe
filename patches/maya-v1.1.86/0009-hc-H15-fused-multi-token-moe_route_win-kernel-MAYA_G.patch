@@ -1,7 +1,7 @@
 From c9acf438dfe3306a7938a9889373ba6d55dccfff Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 14:39:01 +0000
-Subject: [PATCH 09/39] hc: H15 fused multi-token moe_route_win kernel
+Subject: [PATCH 09/72] hc: H15 fused multi-token moe_route_win kernel
  (MAYA_GLM_WIN_ROUTE_FUSED)
 
 ---

@@ -1,7 +1,7 @@
 From cb6cb900b438e62d47182752d4280bdd1107031f Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 01:33:58 +0000
-Subject: [PATCH 18/39] hc: H34b window() setup cleanup & kda_bak_cur_ backup
+Subject: [PATCH 18/72] hc: H34b window() setup cleanup & kda_bak_cur_ backup
  reuse
 
 ---

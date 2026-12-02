@@ -1,0 +1,8 @@
+SINGLE workload       decode tok/s    TTFT s    TTFC s
+code                       139.93      0.32      0.32
+prose                       99.39      0.32      0.32
+structured                 106.19      0.39      0.39
+edit                       188.76      1.70      1.70
+WARNING: 2 single-stream answers under 32 tokens: decode rate unreliable for them
+WARNING: decode varies > 30% between workloads; report per workload, never one number
+[post] GPU0=(57, 462.10 W, 2715 MHz, 13365 MHz, 96886 MiB) MemAvail=37149MiB

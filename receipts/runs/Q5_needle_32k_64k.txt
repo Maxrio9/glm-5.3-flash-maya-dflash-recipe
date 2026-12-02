@@ -1,0 +1,2 @@
+NEEDLE 32K: prompt_tokens=34898 ttfc=9.70s (3598.6 tok/s) ctok=11 match=True reply='COBALT-FALCON-9471'
+NEEDLE 64K: prompt_tokens=69714 ttfc=18.71s (3726.7 tok/s) ctok=11 match=True reply='AMBER-GLACIER-6823'

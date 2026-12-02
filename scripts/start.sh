@@ -11,6 +11,7 @@ MAYA_DIR="${MAYA_DIR:-./project-maya}"
 CONFIG_PATH="${MAYA_CONFIG:-}"
 PORT="${PORT:-8080}"
 PYTHON_BIN="${PYTHON_BIN:-}"
+PROFILE="${MAYA_RECIPE_PROFILE:-single}"
 CPU_LANE=""
 RAM_RESIDENT_OVERRIDE=""
 DRY_RUN=0
@@ -21,11 +22,15 @@ usage() {
 Usage: ./scripts/start.sh --config PATH [options] [-- extra maya.py args]
 
 Options:
-  --config PATH       Path to Maya server config JSON (required; see configs/maya-config.example.json)
+  --config PATH       Path to Maya server config JSON (required; see configs/maya-config*.example.json)
+  --profile NAME      Optimization profile: single (default, 9/9 lossless),
+                      concur (--parallel 8 + DFlash2 + lossless balanced prefill),
+                      concur-amx (concur + opt-in Intel AMX-BF16 on Xeon; pair with --cpu-lane 28),
+                      prefill-fast (opt-in TF32/BF16 Tensor Core prefill up to 4.72K tok/s)
   --maya-dir PATH     Path to built project-maya fork checkout (default: ./project-maya)
   --python PATH       Python interpreter to use (default: <maya-dir>/.venv/bin/python or python3)
   --port PORT         HTTP API port (default: 8080)
-  --cpu-lane N        Set MAYA_GLM_CPU_LANE=N (e.g. 52 on a 28c/56t Xeon; default: auto-detected by Maya)
+  --cpu-lane N        Set MAYA_GLM_CPU_LANE=N (e.g. 52 AVX-512 / 28 AMX on 28c/56t Xeon; default: auto)
   --no-ram-resident   Set MAYA_GLM_RAM_RESIDENT=0 (required if host RAM cannot pin all non-VRAM experts)
   --dry-run           Print effective environment and command without starting the server
   -h, --help          Show this help text
@@ -36,6 +41,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
       CONFIG_PATH="$2"
+      shift 2
+      ;;
+    --profile)
+      PROFILE="$2"
       shift 2
       ;;
     --maya-dir)
@@ -79,6 +88,25 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$PROFILE" in
+  single)
+    ENV_FILE="$REPO_ROOT/configs/recipe.env"
+    ;;
+  concur)
+    ENV_FILE="$REPO_ROOT/configs/recipe-concur.env"
+    ;;
+  concur-amx)
+    ENV_FILE="$REPO_ROOT/configs/recipe-concur.env"
+    ;;
+  prefill-fast)
+    ENV_FILE="$REPO_ROOT/configs/recipe-prefill-optin.env"
+    ;;
+  *)
+    echo "Error: unknown --profile '$PROFILE' (expected: single, concur, concur-amx, prefill-fast)" >&2
+    exit 1
+    ;;
+esac
+
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "Error: missing $ENV_FILE" >&2
   exit 1
@@ -86,6 +114,13 @@ fi
 
 # shellcheck source=../configs/recipe.env
 source "$ENV_FILE"
+
+if [[ "$PROFILE" == "concur-amx" ]]; then
+  export MAYA_EXL3_CPU_AMX=1
+  if [[ -z "$CPU_LANE" && -z "${MAYA_GLM_CPU_LANE:-}" ]]; then
+    echo "[start] Note: concur-amx enabled MAYA_EXL3_CPU_AMX=1; on 28c Xeon pair with '--cpu-lane 28' (physical cores) for best throughput." >&2
+  fi
+fi
 
 if [[ -n "$CPU_LANE" ]]; then
   export MAYA_GLM_CPU_LANE="$CPU_LANE"

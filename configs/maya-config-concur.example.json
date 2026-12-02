@@ -1,0 +1,38 @@
+{
+  "exe": "<MAYA_DIR>/build/maya",
+  "args": [
+    "--glm-pack",
+    "<MODEL_PACK_DIR>",
+    "--max-context",
+    "32768",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "auto",
+    "--kv-streaming",
+    "on",
+    "--expert-profile",
+    "<MAYA_DIR>/data/expert-profile-glm.bin",
+    "--parallel",
+    "8",
+    "--dflash",
+    "<DFLASH_GGUF>"
+  ],
+  "cwd": "<MAYA_DIR>",
+  "tokenizer": "<MODEL_PACK_DIR>/tokenizer",
+  "model_name": "glm-5.3-flash",
+  "gpu": [
+    0
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95
+  },
+  "reasoning_effort": "max",
+  "lib_dirs": [
+    "<CUDA_LIB_DIR>",
+    "<CUDA_TARGET_LIB_DIR>"
+  ],
+  "port": 8080,
+  "log": "<MAYA_DIR>/engine.log"
+}

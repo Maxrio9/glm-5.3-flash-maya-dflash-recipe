@@ -1,7 +1,7 @@
 From 87b878a6b4ba903938dea833d5c55ee0f5dc2916 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 06:39:54 +0000
-Subject: [PATCH 31/39] hc: H53a fuse DFlash2 draft kernels and specialize NT=1
+Subject: [PATCH 31/72] hc: H53a fuse DFlash2 draft kernels and specialize NT=1
  mvc_mma_q4_K
 
 ---

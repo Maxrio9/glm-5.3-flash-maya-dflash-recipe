@@ -1,7 +1,7 @@
 From 5a753978a2e6a45405fccc8a4e6f8ace62d25944 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 11:25:57 +0000
-Subject: [PATCH 03/39] hc: H3 (GPU-local dflash stage) + H4 (skip empty
+Subject: [PATCH 03/72] hc: H3 (GPU-local dflash stage) + H4 (skip empty
  moe_wait/moe_fetch when ram_resident+allcpu)
 
 ---

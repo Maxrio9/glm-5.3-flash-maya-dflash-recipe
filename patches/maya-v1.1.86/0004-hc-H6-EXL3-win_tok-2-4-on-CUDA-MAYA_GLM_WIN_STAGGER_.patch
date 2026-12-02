@@ -1,7 +1,7 @@
 From efb604d20429c3803553ff5e3d8c309b6f9efa6f Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Mon, 30 Nov 2026 12:13:51 +0000
-Subject: [PATCH 04/39] hc: H6 EXL3 win_tok 2/4 on CUDA +
+Subject: [PATCH 04/72] hc: H6 EXL3 win_tok 2/4 on CUDA +
  MAYA_GLM_WIN_STAGGER_MIN_T
 
 ---

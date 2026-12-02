@@ -1,7 +1,7 @@
 From 9269add4d471271da6493b432b0db0f58f6fe328 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 05:01:18 +0000
-Subject: [PATCH 29/39] hc: H48b peeled FirstKs fast path for N=2..8 in vnni_k8
+Subject: [PATCH 29/72] hc: H48b peeled FirstKs fast path for N=2..8 in vnni_k8
 
 ---
  src/kernels/cpu/exl3_cpu.cpp | 355 ++++++++++++++++++-----------------

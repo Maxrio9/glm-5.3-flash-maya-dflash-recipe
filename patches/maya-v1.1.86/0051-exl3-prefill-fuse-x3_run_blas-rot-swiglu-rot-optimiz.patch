@@ -1,0 +1,465 @@
+From f686c5d3598ef3f99668e627c01625125b285b9a Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Tue, 1 Dec 2026 22:18:50 +0000
+Subject: [PATCH 51/72] exl3/prefill: fuse x3_run_blas rot+swiglu+rot, optimize
+ recon/inner_rows, reuse KDA Q/K in w16
+
+---
+ include/maya/kernels/exl3.hpp |   6 ++
+ src/core/glm_prefill.cu       |  86 ++++++++++++----
+ src/kernels/cuda/exl3.cu      | 178 +++++++++++++++++++++++++++++++---
+ 3 files changed, 235 insertions(+), 35 deletions(-)
+
+diff --git a/include/maya/kernels/exl3.hpp b/include/maya/kernels/exl3.hpp
+index d3dca3bf..59389359 100644
+--- a/include/maya/kernels/exl3.hpp
++++ b/include/maya/kernels/exl3.hpp
+@@ -215,6 +215,12 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
+ /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
+ void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                   cudaStream_t s);
++/// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
++void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
++                       const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
++/// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
++void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
++                             const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
+ /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
+ void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
+ /// The decoded W' alone, row-major [k][n] F16 bits (tests).
+diff --git a/src/core/glm_prefill.cu b/src/core/glm_prefill.cu
+index 6b2e9378..5d5a5128 100644
+--- a/src/core/glm_prefill.cu
++++ b/src/core/glm_prefill.cu
+@@ -543,14 +543,17 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
+     const int o = L.place(r0 + a, nrows);
+     float* GU = L.OUTP + (size_t) o * E;   // 2 * n_ff == n_embd: the expert's own OUTP rows hold its gate/up
+     if (rot_rows) {
+-        // gate and up: W' of each, the rows rotated by each one's suh, the outputs by its svh
++        // gate and up: W' of each, the rows rotated by each one's suh (reading scattered x once), then fused
++        // rows_rot_out(gate/up) + SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass
+         for (int r = 0; r < 2; ++r) x3::reconstruct_inner_rows(mat(r), L.w16 + (size_t) r * nff * E, s);
+         uint16_t* X16 = L.w16 + wgu;
+         for (int c0 = 0; c0 < nrows; c0 += gu_rows) {
+             const int n = std::min(gu_rows, nrows - c0);
++            uint16_t* X0 = X16;
++            uint16_t* X1 = X16 + (size_t) gu_rows * E;
++            x3::rows_rot_f16_pair(L.x, E, L.row_tok + r0 + a + c0, n, E, mat(0).suh, mat(1).suh, X0, X1, s);
+             for (int r = 0; r < 2; ++r) {
+-                uint16_t* Xr = X16 + (size_t) r * gu_rows * E;
+-                x3::rows_rot_f16(L.x, E, L.row_tok + r0 + a + c0, n, E, mat(r).suh, Xr, s);
++                uint16_t* Xr = r == 0 ? X0 : X1;
+                 blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, nff, n, E, &one,
+                                      L.w16 + (size_t) r * nff * E, CUDA_R_16F, E, Xr, CUDA_R_16F, E, &zero,
+                                      GU + (size_t) c0 * E + (size_t) r * nff, CUDA_R_32F, E,
+@@ -558,13 +561,12 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
+                         "gemm exl3 gate/up");
+             }
+         }
+-        for (int r = 0; r < 2; ++r) x3::rows_rot_out(GU + (size_t) r * nff, E, nrows, nff, mat(r).svh, s);
+-        gb::swiglu_rows(GU, GU, nrows, nff, L.limit, s, 2 * nff);
+         x3::reconstruct_inner_rows(mat(2), L.w16, s);
+         uint16_t* H16 = L.w16 + wdn;
+         for (int c0 = 0; c0 < nrows; c0 += dn_rows) {
+             const int n = std::min(dn_rows, nrows - c0);
+-            x3::rows_rot_f16(GU + (size_t) c0 * E, E, nullptr, n, nff, mat(2).suh, H16, s);
++            x3::rows_rot_swiglu_rot_f16(GU + (size_t) c0 * E, E, n, nff, mat(0).svh, mat(1).svh, mat(2).suh, L.limit,
++                                        H16, s);
+             blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, L.w16, CUDA_R_16F, nff,
+                                  H16, CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E,
+                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+@@ -2255,10 +2257,27 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             blas_ck(st, "sgemm");
+         }
+     };
++    // Y[t][N] = X16[t][K] . W16[N][K]^T with pre-decoded FP16 weight W16 (for KDA Q/K reuse across sub-batches)
++    const auto hgemm_f16_pre = [&](const uint16_t* W16, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy,
++                                   int Tn, float beta) {
++#if defined(MAYA_USE_HIP)
++        if (S->lt && ldx == Kd) {
++            S->lt->f16(X16, W16, Y, Tn, N, Kd, ldy, beta);
++            if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_after(X16, ldx, Y, ldy, N, Tn, beta, s);
++            return;
++        }
++#endif
++        const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, Tn, Kd, &one, W16, CUDA_R_16F, Kd,
++                                               X16, CUDA_R_16F, ldx, &beta, Y, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
++                                               CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++        gemm_fail(st, "gemm f16 pre", W16, X16, Y, N, Tn, Kd, Kd, ldx, ldy);
++        blas_ck(st, "gemm f16 pre");
++        if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_after(X16, ldx, Y, ldy, N, Tn, beta, s);
++    };
+     // Y[t][N] = X16[t][K] . deq(W)[N][K]^T (tensor cores, F32 accumulate); beta = 1 adds to Y.  A BF16 weight (a
+     // projection the GGUF keeps unquantized) is narrowed to FP16 the same way
+-    const auto hgemm_q = [&](const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy, int Tn,
+-                             float beta) {
++    const auto hgemm_q_buf = [&](const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy, int Tn,
++                                 float beta, uint16_t* w16_buf, int64_t w16_cap) {
+ #if defined(MAYA_USE_HIP)
+         if (!S->lt_tried) {
+             S->lt_tried = true;
+@@ -2271,37 +2290,41 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+                     std::fprintf(stderr, "glm prefill: hipBLASLt GEMM unavailable (%s)\n", lt_err.c_str());
+             }
+         }
+-        if (S->lt) S->lt->rebind(S->w16, S->w16_elems, S->ws, S->ws_bytes);
++        if (S->lt) S->lt->rebind(w16_buf, w16_cap, S->ws, S->ws_bytes);
+ #endif
+         // an EXL3 weight: reconstructed in slices of whole 128-row output rotation blocks (at a sub-batch's 1-2K rows
+         // the decode once + cuBLAS beat exl3::gemm_rows, which decodes again for every 32 rows: KDA projections 2.3 vs
+         // 3.3 s over 9 GPUs for a 6.4K-token prompt)
+         const bool x3w = w.type == maya::kernels::exl3::kTypeEXL3;
+-        int rows = (int) std::max<int64_t>(1, std::min<int64_t>(N, S->w16_elems / Kd));
++        int rows = (int) std::max<int64_t>(1, std::min<int64_t>(N, w16_cap / Kd));
+         if (x3w) rows = std::max(128, rows / 128 * 128);
+         for (int r0 = 0; r0 < N; r0 += rows) {
+             const int n = std::min(rows, N - r0);
+             if (w.type == gf::kTypeBF16)
+-                gb::bf16_to_f16((const uint16_t*) w.q + (size_t) r0 * Kd, S->w16, (int64_t) n * Kd, s);
++                gb::bf16_to_f16((const uint16_t*) w.q + (size_t) r0 * Kd, w16_buf, (int64_t) n * Kd, s);
+             else if (x3w)
+                 maya::kernels::exl3::reconstruct_rows(
+-                    maya::kernels::exl3::view(*(const maya::kernels::exl3::Mat*) w.q, r0, n), S->w16, false, s);
++                    maya::kernels::exl3::view(*(const maya::kernels::exl3::Mat*) w.q, r0, n), w16_buf, false, s);
+             else
+-                glmpf::dequant16(w.type, w.q, r0, n, Kd, S->w16, s);   // glm-dsa B9.1: dequant_f16 + glm-dsa's extra types
++                glmpf::dequant16(w.type, w.q, r0, n, Kd, w16_buf, s);   // glm-dsa B9.1: dequant_f16 + glm-dsa's extra types
+ #if defined(MAYA_USE_HIP)
+             if (S->lt && ldx == Kd) {
+-                S->lt->f16(X16, S->w16, Y + r0, Tn, n, Kd, ldy, beta);
++                S->lt->f16(X16, w16_buf, Y + r0, Tn, n, Kd, ldy, beta);
+                 continue;
+             }
+ #endif
+-            const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &one, S->w16,
++            const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &one, w16_buf,
+                                                    CUDA_R_16F, Kd, X16, CUDA_R_16F, ldx, &beta, Y + r0, CUDA_R_32F, ldy,
+                                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+-            gemm_fail(st, "gemm f16", S->w16, X16, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
++            gemm_fail(st, "gemm f16", w16_buf, X16, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
+             blas_ck(st, "gemm f16");
+         }
+         if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_after(X16, ldx, Y, ldy, N, Tn, beta, s);   // glm-dsa B15.1: a guarded X16's rows scaled back
+     };
++    const auto hgemm_q = [&](const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy, int Tn,
++                             float beta) {
++        hgemm_q_buf(w, N, Kd, X16, ldx, Y, ldy, Tn, beta, S->w16, S->w16_elems);
++    };
+     // the mHC read half for the whole chunk: (write half of the previous block,) mix dots, gates, x / x16
+     glmpf::Io pio{&g, s, S->blas, S->w16, S->w16_elems, S->w32, S->w32_elems, S->uni, S->dsa_keep, S->x, S->x16, S->mixer, S->R, T, p0, state_, &lay_, lat_q8_, (int64_t) S->max_pools, F->dsa.get(), false, S->sub};   // glm-dsa B9.6
+     glmpf::KvIo pkv;   // L1-6 KV streaming: glm-dsa's streamed layers run their chunk on the stage
+@@ -2965,7 +2988,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+         uint16_t* const lat = kv_host != nullptr ? (uint16_t*) S->kv_stage : (uint16_t*) (state_ + dsa_lat_[(size_t) il]);
+ 
+         // ---- the mixer, in sub-batches of S->sub tokens (the recurrences carry their state across)
+-        if (g.arch == GlmArch::GlmDsa && !Ly.recr) { pio.skip_output = skip_output; if (!glmpf::dsa_layer(pio, il, err)) return false; if (glmfast::prefill_submit()) glmfast::submit_queued(s); } else   // glm-dsa B9.6 (+ Windows HIP's MAYA_GLM_PREFILL_FLUSH kick, as below)
++        if (g.arch == GlmArch::GlmDsa && !Ly.recr) { pio.skip_output = skip_output; if (!glmpf::dsa_layer(pio, il, err)) return false; if (glmfast::prefill_submit()) glmfast::submit_queued(s); } else {   // glm-dsa B9.6 (+ Windows HIP's MAYA_GLM_PREFILL_FLUSH kick, as below)
++        // When a KDA chunk spans multiple sub-batches, pre-decode Ly.q (and Ly.k if w16 holds 3 matrices) once.
++        const int64_t kda_mat_elems = (int64_t) DI * E;
++        const bool kda_cache_q =
++            Ly.recr && T > S->sub && Ly.q.type == maya::kernels::exl3::kTypeEXL3 && S->w16_elems >= 2 * kda_mat_elems;
++        const bool kda_cache_k =
++            kda_cache_q && Ly.k.type == maya::kernels::exl3::kTypeEXL3 && S->w16_elems >= 3 * kda_mat_elems;
++        if (kda_cache_q)
++            maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) Ly.q.q, S->w16, false, s);
++        if (kda_cache_k)
++            maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) Ly.k.q, S->w16 + kda_mat_elems,
++                                                  false, s);
++        uint16_t* const kda_scratch =
++            S->w16 + (kda_cache_k ? 2 * kda_mat_elems : (kda_cache_q ? kda_mat_elems : 0));
++        const int64_t kda_scratch_elems = S->w16_elems - (kda_scratch - S->w16);
+         for (int t0 = 0; t0 < T; t0 += S->sub) {
+             const int tn = std::min(S->sub, T - t0);
+             const float* xs = S->x + (size_t) t0 * E;
+@@ -2974,9 +3011,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             if (Ly.recr) {
+                 Carve c{S->uni};
+                 KdaBufs B = carve_kda(c, (size_t) tn, g);
+-                hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
+-                hgemm_q(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
+-                hgemm_q(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f);
++                if (kda_cache_q)
++                    hgemm_f16_pre(S->w16, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
++                else
++                    hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
++                if (kda_cache_k)
++                    hgemm_f16_pre(S->w16 + kda_mat_elems, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
++                else
++                    hgemm_q_buf(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f, kda_scratch, kda_scratch_elems);
++                hgemm_q_buf(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f, kda_scratch, kda_scratch_elems);
+                 sgemm_bf16(Ly.f_a, HD, E, xs, E, B.fa, HD, tn, 1.0f);
+                 sgemm_bf16(Ly.g_a, HD, E, xs, E, B.ga, HD, tn, 1.0f);
+                 sgemm_bf16(Ly.beta, g.n_head, E, xs, E, B.beta, g.n_head, tn, 1.0f);
+@@ -3045,7 +3088,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+                                 Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s);
+                 }
+                 S->mark("kda_rec", s);
+-                if (!skip_output) hgemm_q(Ly.out, E, DI, B.out16, DI, mixer, E, tn, 0.0f);
++                if (!skip_output) hgemm_q_buf(Ly.out, E, DI, B.out16, DI, mixer, E, tn, 0.0f, kda_scratch, kda_scratch_elems);
+             } else {
+                 Carve c{S->uni};
+                 DsaBufs B = carve_dsa(c, (size_t) tn, g, S->max_pools);
+@@ -3197,6 +3240,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             // Windows HIP: the sub-batch goes to the GPU while the next one queues (glmfast::submit_queued)
+             if (glmfast::prefill_submit()) glmfast::submit_queued(s);
+         }
++        }
+         if (kv_host != nullptr && hh < 0 && !kv_prefetch(kv_dsa_from(il + 1))) return false;   // (the stage is read: the next one's; halves: B copies its prefix itself)
+ 
+         S->mark(Ly.recr ? "kda" : "dsa", s);
+diff --git a/src/kernels/cuda/exl3.cu b/src/kernels/cuda/exl3.cu
+index ce6ca37f..d1c48cf3 100644
+--- a/src/kernels/cuda/exl3.cu
++++ b/src/kernels/cuda/exl3.cu
+@@ -1674,6 +1674,27 @@ __global__ void win_wait_kernel(const unsigned* p, unsigned v) {
+ }
+ 
+ // ---------------------------------------------------------------- reconstruction
++__device__ __forceinline__ uint32_t ld_trellis_u32(const uint32_t* p) {
++#if defined(MAYA_USE_HIP)
++    return __ldg(p);
++#else
++    return __ldcs(p);
++#endif
++}
++
++__device__ __forceinline__ void load_h16_4(const uint16_t* __restrict__ p, float (&sc)[4]) {
++    if (((uintptr_t) p & 7u) == 0u) {
++        const uint2 u = *reinterpret_cast<const uint2*>(p);
++        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
++        const float2 f0 = __half22float2(h2[0]);
++        const float2 f1 = __half22float2(h2[1]);
++        sc[0] = f0.x; sc[1] = f0.y; sc[2] = f1.x; sc[3] = f1.y;
++    } else {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) sc[i] = h2f(p[i]);
++    }
++}
++
+ // grid (n / 128, k / 128): the 128 x 128 block of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r])
+ template <int K2, int cb>
+ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __restrict__ tr, int ld,
+@@ -1688,14 +1709,27 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
+     // decode: warp w takes the 16-row slices w (8 tiles each)
+     for (int ks = warp; ks < 8; ks += kWarps) {
+         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
++        uint32_t w_cur = 0u;
++        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+         for (int t = 0; t < 8; ++t) {
+-            float v[8];
+-            decode8<K2, cb>(src + t * W, lane, v);
++            uint32_t f[4];
++            if constexpr (K2 == 8) {
++                const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
++                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
++                uint32_t s[8];
++                states4(w_prev, w_cur, s);
++                decode_states<cb, false>(s, f);
++                w_cur = w_next;
++            } else {
++                frag8<K2, cb>(src + t * W, lane, f);
++            }
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                const int r = ks * 16 + (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
+-                const int c = t * 16 + (lane >> 2) + 8 * (j >> 2);
+-                tile[r * P + c] = __float2half_rn(v[j]);
++            for (int i = 0; i < 4; ++i) {
++                const __half2 h2 = u2h(f[i]);
++                const int r = ks * 16 + (lane & 3) * 2 + 8 * (i & 1);
++                const int c = t * 16 + (lane >> 2) + 8 * (i >> 1);
++                tile[r * P + c] = __low2half(h2);
++                tile[(r + 1) * P + c] = __high2half(h2);
+             }
+         }
+     }
+@@ -1711,6 +1745,8 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
+     }
+     __syncthreads();
+     // H along the inputs, the scales, the transposed store
++    float su[4];
++    load_h16_4(suh + kb * kCols + lane * 4, su);
+     for (int c = warp; c < kCols; c += kWarps) {
+         float v[4];
+ #pragma unroll
+@@ -1718,16 +1754,23 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
+         had128(v, lane);
+         const float sv = h2f(svh[nb * kCols + c]);
+         uint16_t* d = dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4;
++        uint16_t out[4];
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            const float w = v[i] * sv * h2f(suh[kb * kCols + lane * 4 + i]);
++            const float w = v[i] * sv * su[i];
+             if (bf16) {
+                 const uint32_t u = __float_as_uint(w);
+-                d[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
++                out[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
+             } else {
+-                d[i] = __half_as_ushort(__float2half_rn(w));
++                out[i] = __half_as_ushort(__float2half_rn(w));
+             }
+         }
++        if (((uintptr_t) d & 7u) == 0u) {
++            *reinterpret_cast<uint2*>(d) = *reinterpret_cast<const uint2*>(out);
++        } else {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) d[i] = out[i];
++        }
+     }
+ }
+ 
+@@ -1761,10 +1804,21 @@ __global__ void __launch_bounds__(kThreads) inner_rows_kernel(const uint32_t* __
+     for (int ks = warp; ks < 8; ks += kWarps) {
+         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
+         const int r = ks * 16 + 2 * t;
++        uint32_t w_cur = 0u;
++        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+ #pragma unroll
+         for (int tc = 0; tc < 8; ++tc) {
+             uint32_t f[4];
+-            frag8<K2, cb>(src + tc * W, lane, f);
++            if constexpr (K2 == 8) {
++                const uint32_t w_next = (tc + 1 < 8) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
++                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
++                uint32_t s[8];
++                states4(w_prev, w_cur, s);
++                decode_states<cb, false>(s, f);
++                w_cur = w_next;
++            } else {
++                frag8<K2, cb>(src + tc * W, lane, f);
++            }
+             const int c = tc * 16 + g;
+             *reinterpret_cast<uint32_t*>(&tile[c * P + r]) = f[0];
+             *reinterpret_cast<uint32_t*>(&tile[c * P + r + 8]) = f[1];
+@@ -1792,6 +1846,72 @@ __global__ void __launch_bounds__(kThreads) rows_rot_f16_kernel(const float* __r
+     chunk_load(xin, suh, b * kCols, lane, v, sc);
+     chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
+ }
++// ... pair of rotated FP16 inputs (gate + up), reading scattered x[idx[r]] once
++__global__ void __launch_bounds__(kThreads) rows_rot_f16_pair_kernel(
++    const float* __restrict__ x, int ldx, const int* __restrict__ idx, int nrows, int ncols,
++    const uint16_t* __restrict__ suh0, const uint16_t* __restrict__ suh1, uint16_t* __restrict__ out0,
++    uint16_t* __restrict__ out1) {
++    const int lane = threadIdx.x & 31, nb = ncols / kCols;
++    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
++    if (w >= nrows * nb) return;
++    const int r = w / nb, b = w % nb;
++    const int base = b * kCols + lane * 4;
++    const float* src = x + (size_t) (idx != nullptr ? idx[r] : r) * ldx + base;
++    float v0[4], v1[4];
++    if (((uintptr_t) src & 15u) == 0u) {
++        const float4 f4 = *reinterpret_cast<const float4*>(src);
++        v0[0] = v1[0] = f4.x; v0[1] = v1[1] = f4.y; v0[2] = v1[2] = f4.z; v0[3] = v1[3] = f4.w;
++    } else {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) v0[i] = v1[i] = src[i];
++    }
++    float sc0[4], sc1[4];
++    load_h16_4(suh0 + base, sc0);
++    load_h16_4(suh1 + base, sc1);
++    chunk_store(v0, sc0, lane, reinterpret_cast<__half*>(out0) + (size_t) r * ncols + b * kCols);
++    chunk_store(v1, sc1, lane, reinterpret_cast<__half*>(out1) + (size_t) r * ncols + b * kCols);
++}
++// ... fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one pass
++__global__ void __launch_bounds__(kThreads) rows_rot_swiglu_rot_f16_kernel(
++    const float* __restrict__ gu, int ldg, int nrows, int nff, const uint16_t* __restrict__ sv_g,
++    const uint16_t* __restrict__ sv_u, const uint16_t* __restrict__ su_d, float limit, uint16_t* __restrict__ h16) {
++    const int lane = threadIdx.x & 31, nb = nff / kCols;
++    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
++    if (w >= nrows * nb) return;
++    const int r = w / nb, b = w % nb;
++    const int base = b * kCols + lane * 4;
++    const float* pg = gu + (size_t) r * ldg + base;
++    const float* pu = gu + (size_t) r * ldg + nff + base;
++    float vg[4], vu[4];
++    if (((uintptr_t) pg & 15u) == 0u) {
++        const float4 fg = *reinterpret_cast<const float4*>(pg);
++        vg[0] = fg.x; vg[1] = fg.y; vg[2] = fg.z; vg[3] = fg.w;
++    } else {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) vg[i] = pg[i];
++    }
++    if (((uintptr_t) pu & 15u) == 0u) {
++        const float4 fu = *reinterpret_cast<const float4*>(pu);
++        vu[0] = fu.x; vu[1] = fu.y; vu[2] = fu.z; vu[3] = fu.w;
++    } else {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) vu[i] = pu[i];
++    }
++    had128(vg, lane);
++    had128(vu, lane);
++    float svg[4], svu[4], sud[4];
++    load_h16_4(sv_g + base, svg);
++    load_h16_4(sv_u + base, svu);
++    load_h16_4(su_d + base, sud);
++    float h[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const float g = fminf(__fmul_rn(vg[i], svg[i]), limit);
++        const float u = fminf(fmaxf(__fmul_rn(vu[i], svu[i]), -limit), limit);
++        h[i] = (g / (1.0f + expf(-g))) * u;
++    }
++    chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
++}
+ // ... and its output rotation in place (block_out's arithmetic)
+ __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
+                                                                 const uint16_t* __restrict__ svh) {
+@@ -1799,13 +1919,25 @@ __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ld
+     const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+     if (w >= nrows * nb) return;
+     const int r = w / nb, b = w % nb;
+-    float* p = y + (size_t) r * ldy + b * kCols;
+-    float v[4];
++    const int base = b * kCols + lane * 4;
++    float* p = y + (size_t) r * ldy + base;
++    float v[4], sv[4];
++    if (((uintptr_t) p & 15u) == 0u) {
++        const float4 f4 = *reinterpret_cast<const float4*>(p);
++        v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
++    } else {
+ #pragma unroll
+-    for (int i = 0; i < 4; ++i) v[i] = p[lane * 4 + i];
++        for (int i = 0; i < 4; ++i) v[i] = p[i];
++    }
+     had128(v, lane);
++    load_h16_4(svh + base, sv);
++    if (((uintptr_t) p & 15u) == 0u) {
++        *reinterpret_cast<float4*>(p) = make_float4(__fmul_rn(v[0], sv[0]), __fmul_rn(v[1], sv[1]),
++                                                    __fmul_rn(v[2], sv[2]), __fmul_rn(v[3], sv[3]));
++    } else {
+ #pragma unroll
+-    for (int i = 0; i < 4; ++i) p[lane * 4 + i] = __fmul_rn(v[i], h2f(svh[b * kCols + lane * 4 + i]));
++        for (int i = 0; i < 4; ++i) p[i] = __fmul_rn(v[i], sv[i]);
++    }
+ }
+ 
+ __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ idx, int ncols,
+@@ -4197,6 +4329,24 @@ void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols,
+     launch_check("rows_rot_f16");
+ }
+ 
++void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
++                       const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s) {
++    if (nrows <= 0) return;
++    const long long warps = (long long) nrows * (ncols / kCols);
++    rows_rot_f16_pair_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
++        x, ldx, idx, nrows, ncols, suh0, suh1, out0, out1);
++    launch_check("rows_rot_f16_pair");
++}
++
++void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
++                             const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s) {
++    if (nrows <= 0) return;
++    const long long warps = (long long) nrows * (nff / kCols);
++    rows_rot_swiglu_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
++        gu, ldg, nrows, nff, sv_g, sv_u, su_d, limit, h16);
++    launch_check("rows_rot_swiglu_rot_f16");
++}
++
+ void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {
+     if (nrows <= 0) return;
+     const long long warps = (long long) nrows * (ncols / kCols);
+-- 
+2.56.1
+

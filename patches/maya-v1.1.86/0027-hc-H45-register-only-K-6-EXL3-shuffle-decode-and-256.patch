@@ -1,7 +1,7 @@
 From 0ffe0cbc75c4584078f3b6e1141a05cb9987c36c Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 04:04:53 +0000
-Subject: [PATCH 27/39] hc: H45 register-only K=6 EXL3 shuffle decode and
+Subject: [PATCH 27/72] hc: H45 register-only K=6 EXL3 shuffle decode and
  256-thread split-K/SwiGLU
 
 ---

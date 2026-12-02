@@ -1,7 +1,7 @@
 From c3cd598384ed9f8056a6bcbf6f47e8b10f909128 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 10:40:34 +0000
-Subject: [PATCH 39/39] hc: H59b win_gu grid reorder, guarded float4/uint2 IO,
+Subject: [PATCH 39/72] hc: H59b win_gu grid reorder, guarded float4/uint2 IO,
  and single-fence pair_last
 
 ---

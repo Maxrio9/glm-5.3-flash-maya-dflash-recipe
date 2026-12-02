@@ -1,7 +1,7 @@
 From fa3614fc7bcde4fbbdd452f2774465b5aa103e30 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 07:45:15 +0000
-Subject: [PATCH 33/39] hc: H55b fuse per-token combine_weighted and publish
+Subject: [PATCH 33/72] hc: H55b fuse per-token combine_weighted and publish
  into x3_jobs
 
 ---

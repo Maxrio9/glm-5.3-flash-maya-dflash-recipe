@@ -1,7 +1,7 @@
 From 522496966541ba289245935bae71eb2da920ee80 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 08:31:57 +0000
-Subject: [PATCH 36/39] hc: H57a overlap hc3 Sinkhorn, specialize
+Subject: [PATCH 36/72] hc: H57a overlap hc3 Sinkhorn, specialize
  headwise_gemv_cols, batch dsa_select_all
 
 ---

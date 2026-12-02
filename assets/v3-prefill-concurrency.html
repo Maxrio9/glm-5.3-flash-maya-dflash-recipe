@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GLM-5.3-Flash + DFlash2 — Project Maya v3 Concurrency & Prefill</title>
+<style>
+@font-face {
+  font-family: "House Sans";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "House Mono";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf");
+  font-weight: 400;
+}
+@font-face {
+  font-family: "House Mono";
+  src: url("file:///usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf");
+  font-weight: 700;
+}
+
+:root {
+  --ground: #e9eae6;
+  --paper: #f4f4f0;
+  --ink: #23262b;
+  --dim: #52575f;
+  --brick: #a83a24;
+  --teal: #1f6373;
+  --green: #1f6852;
+  --grid: rgba(35, 38, 43, 0.06);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  width: 1400px;
+  height: 820px;
+  overflow: hidden;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: "House Sans", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.sheet {
+  position: relative;
+  width: 1400px;
+  height: 820px;
+  padding: 36px 44px 28px 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background-color: var(--ground);
+  background-image:
+    linear-gradient(to right, var(--grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+  background-size: 80px 80px;
+}
+
+.crop { position: absolute; width: 14px; height: 14px; }
+.crop.tl { top: 18px; left: 18px; border-top: 2px solid var(--ink); border-left: 2px solid var(--ink); }
+.crop.tr { top: 18px; right: 18px; border-top: 2px solid var(--ink); border-right: 2px solid var(--ink); }
+.crop.bl { bottom: 18px; left: 18px; border-bottom: 2px solid var(--ink); border-left: 2px solid var(--ink); }
+.crop.br { bottom: 18px; right: 18px; border-bottom: 2px solid var(--ink); border-right: 2px solid var(--ink); }
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  border-bottom: 2px solid var(--ink);
+  padding-bottom: 14px;
+}
+
+.eyebrow {
+  font-family: "House Mono", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--brick);
+  margin-bottom: 6px;
+}
+
+h1 {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.sub {
+  font-size: 14.5px;
+  color: var(--dim);
+  margin-top: 5px;
+}
+
+.pill-strip {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.pill {
+  font-family: "House Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 6px 11px;
+  border-radius: 5px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper);
+  white-space: nowrap;
+}
+.pill.green {
+  color: var(--green);
+  border-color: var(--green);
+  background: rgba(31, 104, 82, 0.10);
+}
+
+.panels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+  flex: 1;
+  margin: 16px 0;
+}
+
+.card {
+  background: rgba(244, 244, 240, 0.94);
+  border: 1.5px solid #a8aba3;
+  border-radius: 7px;
+  padding: 18px 22px 14px 22px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  border-bottom: 1.5px solid var(--ink);
+  padding-bottom: 9px;
+  margin-bottom: 6px;
+}
+
+.card-title {
+  font-family: "House Mono", monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.card-sub {
+  font-family: "House Mono", monospace;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.legend {
+  display: flex;
+  gap: 14px;
+  font-family: "House Mono", monospace;
+  font-size: 11px;
+  color: var(--dim);
+  margin-bottom: 6px;
+}
+.leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.sw { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+.sw-stock { background: repeating-linear-gradient(-45deg, #cfd2cb, #cfd2cb 3px, #f1f1ed 3px, #f1f1ed 6px); border: 1px solid #8a8e87; }
+.sw-v2 { background: #7f8c8d; }
+.sw-teal { background: var(--teal); }
+.sw-brick { background: var(--brick); }
+
+.callout {
+  background: rgba(31, 99, 115, 0.08);
+  border-left: 3.5px solid var(--teal);
+  padding: 9px 12px;
+  font-family: "House Mono", monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.callout.brick {
+  background: rgba(168, 58, 36, 0.08);
+  border-left-color: var(--brick);
+}
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  font-family: "House Mono", monospace;
+  font-size: 11px;
+  color: var(--dim);
+  border-top: 1px solid #b4b7b0;
+  padding-top: 10px;
+}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="crop tl"></div>
+  <div class="crop tr"></div>
+  <div class="crop bl"></div>
+  <div class="crop br"></div>
+
+  <div class="header">
+    <div>
+      <div class="eyebrow">PROJECT MAYA v3 (glm53-dflash-opt-v3) · GLM-5.3-FLASH EXL3 4.05 BPW + DFLASH2</div>
+      <h1>Multi-User Concurrency &amp; Long-Context Prefill</h1>
+      <div class="sub">33 new commits atop v2: multi-slot DFlash2 + CUDA-graphed draft_batch + host-pinned snapshots + BM=64 / w16 / Tensor Core prefill.</div>
+    </div>
+    <div class="pill-strip">
+      <div class="pill green">0 ERRORS · 96–98% SPEC ACC</div>
+      <div class="pill">32K &amp; 64K NEEDLES: EXACT</div>
+    </div>
+  </div>
+
+  <div class="panels">
+    <!-- LEFT PANEL: CONCURRENCY -->
+    <div class="card">
+      <div>
+        <div class="card-head">
+          <span class="card-title">Multi-User Concurrency (--parallel 8)</span>
+          <span class="card-sub">Aggregate tok/s · DFlash2</span>
+        </div>
+        <div class="legend">
+          <span class="leg-item"><span class="sw sw-stock"></span>Stock v1.1.86</span>
+          <span class="leg-item"><span class="sw sw-v2"></span>v2</span>
+          <span class="leg-item"><span class="sw sw-teal"></span>v3 AVX-512</span>
+          <span class="leg-item"><span class="sw sw-brick"></span>v3 AMX-BF16 (opt-in)</span>
+        </div>
+      </div>
+
+      <!-- SVG: track x=106..476 => 370px = 185 tok/s => 2.0 px per tok/s -->
+      <svg viewBox="0 0 610 476" width="100%" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="hatch1" width="7" height="7" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+            <rect width="7" height="7" fill="#ecece8"/>
+            <line x1="0" y1="0" x2="0" y2="7" stroke="#b9bcb5" stroke-width="2.8"/>
+          </pattern>
+        </defs>
+
+        <g stroke="#dadcd5" stroke-width="1" stroke-dasharray="3 4">
+          <line x1="186" y1="22" x2="186" y2="442"/>
+          <line x1="266" y1="22" x2="266" y2="442"/>
+          <line x1="346" y1="22" x2="346" y2="442"/>
+          <line x1="426" y1="22" x2="426" y2="442"/>
+        </g>
+
+        <text x="4" y="18" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#52575f">STANDARD PROMPTS (256 TOK OUT)</text>
+
+        <!-- c=2: Stock 55.2 (110.4), v2 59.9 (119.8), v3 AVX 141.2 (282.4), v3 AMX 141.3 (282.6) -->
+        <g>
+          <text x="4" y="60" font-family="House Sans, sans-serif" font-size="16" font-weight="800" fill="#23262b">c = 2</text>
+          <text x="4" y="77" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">2.36× vs v2</text>
+          <rect x="106" y="32" width="110.4" height="14" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="223" y="43" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">55.2</text>
+          <rect x="106" y="48" width="119.8" height="14" fill="#7f8c8d"/>
+          <text x="232" y="59" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">59.9</text>
+          <rect x="106" y="64" width="282.4" height="14" fill="#1f6373"/>
+          <text x="395" y="75" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">141.2</text>
+          <rect x="106" y="80" width="282.6" height="14" fill="#a83a24"/>
+          <text x="395" y="91" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">141.3</text>
+        </g>
+
+        <!-- c=4: Stock 55.3 (110.6), v2 60.7 (121.4), v3 AVX 146.3 (292.6), v3 AMX 147.1 (294.2) -->
+        <g>
+          <text x="4" y="136" font-family="House Sans, sans-serif" font-size="16" font-weight="800" fill="#23262b">c = 4</text>
+          <text x="4" y="153" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">2.42× vs v2</text>
+          <rect x="106" y="108" width="110.6" height="14" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="223" y="119" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">55.3</text>
+          <rect x="106" y="124" width="121.4" height="14" fill="#7f8c8d"/>
+          <text x="234" y="135" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">60.7</text>
+          <rect x="106" y="140" width="292.6" height="14" fill="#1f6373"/>
+          <text x="405" y="151" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">146.3</text>
+          <rect x="106" y="156" width="294.2" height="14" fill="#a83a24"/>
+          <text x="407" y="167" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">147.1</text>
+        </g>
+
+        <!-- c=8: Stock 60.0 (120), v2 66.9 (133.8), v3 AVX 164.7 (329.4), v3 AMX 166.6 (333.2) -->
+        <g>
+          <text x="4" y="212" font-family="House Sans, sans-serif" font-size="16" font-weight="800" fill="#23262b">c = 8</text>
+          <text x="4" y="229" font-family="House Mono, monospace" font-size="10.5" font-weight="700" fill="#a83a24">2.49× vs v2</text>
+          <rect x="106" y="184" width="120.0" height="14" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="233" y="195" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">60.0 (8.2/stream)</text>
+          <rect x="106" y="200" width="133.8" height="14" fill="#7f8c8d"/>
+          <text x="247" y="211" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">66.9 (p95 4.24s)</text>
+          <rect x="106" y="216" width="329.4" height="14" fill="#1f6373"/>
+          <text x="442" y="227" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">164.7 (30.1/stream)</text>
+          <rect x="106" y="232" width="333.2" height="14" fill="#a83a24"/>
+          <text x="446" y="243" font-family="House Mono, monospace" font-size="11.5" font-weight="700" fill="#a83a24">166.6 (1.14s p95)</text>
+        </g>
+
+        <line x1="4" y1="264" x2="606" y2="264" stroke="#c4c6bf" stroke-width="1.2"/>
+        <text x="4" y="284" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#52575f">LONG COLD PROMPTS (~1.5K WORDS IN, 128 OUT)</text>
+
+        <!-- long c=2: Stock 35.5 (71.0), v2 38.0 (76.0), v3 AMX 84.0 (168.0) -->
+        <g>
+          <text x="4" y="315" font-family="House Sans, sans-serif" font-size="15.5" font-weight="800" fill="#23262b">Long c=2</text>
+          <rect x="106" y="294" width="71.0" height="12" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="184" y="304" font-family="House Mono, monospace" font-size="10" fill="#52575f">35.5</text>
+          <rect x="106" y="308" width="76.0" height="12" fill="#7f8c8d"/>
+          <text x="189" y="318" font-family="House Mono, monospace" font-size="10" fill="#52575f">38.0</text>
+          <rect x="106" y="322" width="168.0" height="14" fill="#a83a24"/>
+          <text x="281" y="333" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">84.0 (2.21× v2)</text>
+        </g>
+
+        <!-- long c=4: Stock 38.4 (76.8), v2 39.4 (78.8), v3 AMX 91.1 (182.2) -->
+        <g>
+          <text x="4" y="366" font-family="House Sans, sans-serif" font-size="15.5" font-weight="800" fill="#23262b">Long c=4</text>
+          <rect x="106" y="346" width="76.8" height="12" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="190" y="356" font-family="House Mono, monospace" font-size="10" fill="#52575f">38.4</text>
+          <rect x="106" y="360" width="78.8" height="12" fill="#7f8c8d"/>
+          <text x="192" y="370" font-family="House Mono, monospace" font-size="10" fill="#52575f">39.4</text>
+          <rect x="106" y="374" width="182.2" height="14" fill="#a83a24"/>
+          <text x="295" y="385" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">91.1 (2.31× v2)</text>
+        </g>
+
+        <!-- long c=8: Stock 40.4 (80.8), v2 42.0 (84.0), v3 AMX 98.6 (197.2) -->
+        <g>
+          <text x="4" y="418" font-family="House Sans, sans-serif" font-size="15.5" font-weight="800" fill="#23262b">Long c=8</text>
+          <rect x="106" y="398" width="80.8" height="12" fill="url(#hatch1)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="194" y="408" font-family="House Mono, monospace" font-size="10" fill="#52575f">40.4 (14.77s p95)</text>
+          <rect x="106" y="412" width="84.0" height="12" fill="#7f8c8d"/>
+          <text x="197" y="422" font-family="House Mono, monospace" font-size="10" fill="#52575f">42.0 (14.78s p95)</text>
+          <rect x="106" y="426" width="197.2" height="14" fill="#a83a24"/>
+          <text x="310" y="437" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">98.6 (6.05s p95 · 2.35×)</text>
+        </g>
+
+        <line x1="106" y1="448" x2="476" y2="448" stroke="#23262b" stroke-width="1.6"/>
+        <g font-family="House Mono, monospace" font-size="10.5" fill="#6b7078" text-anchor="middle">
+          <text x="106" y="464">0</text>
+          <text x="186" y="464">40</text>
+          <text x="266" y="464">80</text>
+          <text x="346" y="464">120</text>
+          <text x="426" y="464">160</text>
+        </g>
+      </svg>
+
+      <div class="callout brick">
+        <strong>p95 TTFT @ c=8:</strong> 4.24s → 1.00–1.14s (−73%) on short, 14.78s → 6.05s (−59%) on 1.5K-word prompts.<br>
+        <strong>Note:</strong> <code>--parallel 8</code> reserves 4.9 GB (−415 experts) for 8 lanes; single-user setups should keep <code>--parallel 1</code>.
+      </div>
+    </div>
+
+    <!-- RIGHT PANEL: PREFILL -->
+    <div class="card">
+      <div>
+        <div class="card-head">
+          <span class="card-title">Long-Context Prompt Prefill (2K → 64K)</span>
+          <span class="card-sub">Prompt tok/s (median)</span>
+        </div>
+        <div class="legend">
+          <span class="leg-item"><span class="sw sw-stock"></span>Stock / v2</span>
+          <span class="leg-item"><span class="sw sw-teal"></span>v3 Lossless FP32</span>
+          <span class="leg-item"><span class="sw sw-brick"></span>v3 TF32 / BF16-TC (opt-in)</span>
+        </div>
+      </div>
+
+      <!-- SVG: track x=100..475 => 375px = 5000 tok/s => 0.075 px per tok/s -->
+      <svg viewBox="0 0 610 476" width="100%" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="hatch2" width="7" height="7" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+            <rect width="7" height="7" fill="#ecece8"/>
+            <line x1="0" y1="0" x2="0" y2="7" stroke="#b9bcb5" stroke-width="2.8"/>
+          </pattern>
+        </defs>
+
+        <g stroke="#dadcd5" stroke-width="1" stroke-dasharray="3 4">
+          <line x1="175" y1="18" x2="175" y2="442"/>
+          <line x1="250" y1="18" x2="250" y2="442"/>
+          <line x1="325" y1="18" x2="325" y2="442"/>
+          <line x1="400" y1="18" x2="400" y2="442"/>
+          <line x1="475" y1="18" x2="475" y2="442"/>
+        </g>
+
+        <!-- 2K: v2 910.1 (68.3), FP32 1825.3 P5a (136.9), TF32 1888.9 (141.7) -->
+        <g>
+          <text x="4" y="45" font-family="House Sans, sans-serif" font-size="16.5" font-weight="800" fill="#23262b">2K len</text>
+          <text x="4" y="63" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">TTFT 1.82→0.88s</text>
+          <rect x="100" y="24" width="68.3" height="16" fill="url(#hatch2)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="175" y="36" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">910</text>
+          <rect x="100" y="42" width="136.9" height="16" fill="#1f6373"/>
+          <text x="244" y="54" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">1,825 (FP32, 2.01×)</text>
+          <rect x="100" y="60" width="141.7" height="16" fill="#a83a24"/>
+          <text x="249" y="72" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">1,889 (TF32, 2.08×)</text>
+        </g>
+
+        <!-- 8K: v2 2397.9 (179.8), FP32 3563.1 P5a (267.2), TF32 3647.3 (273.5) -->
+        <g>
+          <text x="4" y="130" font-family="House Sans, sans-serif" font-size="16.5" font-weight="800" fill="#23262b">8K len</text>
+          <text x="4" y="148" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">TTFT 2.71→1.78s</text>
+          <rect x="100" y="109" width="179.8" height="16" fill="url(#hatch2)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="287" y="121" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">2,398</text>
+          <rect x="100" y="127" width="267.2" height="16" fill="#1f6373"/>
+          <text x="374" y="139" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">3,563 (+49%)</text>
+          <rect x="100" y="145" width="273.5" height="16" fill="#a83a24"/>
+          <text x="381" y="157" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">3,647 (+52%)</text>
+        </g>
+
+        <!-- 16K: v2 3066.4 (230.0), FP32 3826.4 P5a (287.0), TF32 4248.2 (318.6) -->
+        <g>
+          <text x="4" y="215" font-family="House Sans, sans-serif" font-size="16.5" font-weight="800" fill="#23262b">16K len</text>
+          <text x="4" y="233" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">TTFT 4.22→3.05s</text>
+          <rect x="100" y="194" width="230.0" height="16" fill="url(#hatch2)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="337" y="206" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">3,066</text>
+          <rect x="100" y="212" width="287.0" height="16" fill="#1f6373"/>
+          <text x="394" y="224" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">3,826 (+25%)</text>
+          <rect x="100" y="230" width="318.6" height="16" fill="#a83a24"/>
+          <text x="426" y="242" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">4,248 (+39%)</text>
+        </g>
+
+        <!-- 32K: v2 3218.2 (241.4), FP32 4179.6 (313.5), TF32 4631.0 (347.3) -->
+        <g>
+          <text x="4" y="300" font-family="House Sans, sans-serif" font-size="16.5" font-weight="800" fill="#23262b">32K len</text>
+          <text x="4" y="318" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">TTFT 8.03→5.58s</text>
+          <rect x="100" y="279" width="241.4" height="16" fill="url(#hatch2)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="348" y="291" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">3,218</text>
+          <rect x="100" y="297" width="313.5" height="16" fill="#1f6373"/>
+          <text x="420" y="309" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">4,180 (+30%)</text>
+          <rect x="100" y="315" width="347.3" height="16" fill="#a83a24"/>
+          <text x="454" y="327" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#a83a24">4,631 (+44%)</text>
+        </g>
+
+        <!-- 64K: v2 3233.3 (242.5), FP32 4223.6 (316.8), TF32 4719.9 (354.0) -->
+        <g>
+          <text x="4" y="385" font-family="House Sans, sans-serif" font-size="16.5" font-weight="800" fill="#23262b">64K len</text>
+          <text x="4" y="403" font-family="House Mono, monospace" font-size="10.5" font-weight="700" fill="#a83a24">15.98→10.94s</text>
+          <rect x="100" y="364" width="242.5" height="16" fill="url(#hatch2)" stroke="#8b8e87" stroke-width="1"/>
+          <text x="349" y="376" font-family="House Mono, monospace" font-size="10.5" fill="#52575f">3,233 (15.98s)</text>
+          <rect x="100" y="382" width="316.8" height="16" fill="#1f6373"/>
+          <text x="423" y="394" font-family="House Mono, monospace" font-size="11" font-weight="700" fill="#1f6373">4,224 (+30.6%)</text>
+          <rect x="100" y="400" width="354.0" height="16" fill="#a83a24"/>
+          <text x="461" y="412" font-family="House Mono, monospace" font-size="11.5" font-weight="700" fill="#a83a24">4,720 (+46.0%)</text>
+        </g>
+
+        <line x1="100" y1="448" x2="475" y2="448" stroke="#23262b" stroke-width="1.6"/>
+        <g font-family="House Mono, monospace" font-size="10.5" fill="#6b7078" text-anchor="middle">
+          <text x="100" y="464">0</text>
+          <text x="175" y="464">1K</text>
+          <text x="250" y="464">2K</text>
+          <text x="325" y="464">3K</text>
+          <text x="400" y="464">4K</text>
+          <text x="475" y="464">5K tok/s</text>
+        </g>
+      </svg>
+
+      <div class="callout">
+        <strong>64K Prompt TTFT:</strong> 15.98s (v2) → 12.23s (lossless FP32) → 10.94s (TF32/BF16-TC, 44.4s full suite).<br>
+        <strong>Quality:</strong> Lossless FP32 passed exact needle recall at 34.9K &amp; 69.7K tokens; TF32/BF16-TC trades FP32 bit-identity.
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>Single workstation: RTX PRO 6000 Blackwell 96 GB (600 W) + Xeon w7-3465X (28c/56t, 128 GB DDR5, partly RAM-offloaded)</span>
+    <span>github.com/Maxrio9/project-maya @ glm53-dflash-opt-v3 (2cae96bd)</span>
+  </div>
+</div>
+</body>
+</html>

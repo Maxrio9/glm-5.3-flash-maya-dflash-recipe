@@ -1,7 +1,7 @@
 From 8bddb96c7f6715b6084c39072522289a0ce6cbc7 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 01:55:58 +0000
-Subject: [PATCH 19/39] hc: H36 Workers cache-line separation, batched done,
+Subject: [PATCH 19/72] hc: H36 Workers cache-line separation, batched done,
  and x3_jobs inline out
 
 ---

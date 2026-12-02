@@ -1,0 +1,226 @@
+From 7cc7631fd591ac804dc655eac2c320a73a24d7f8 Mon Sep 17 00:00:00 2001
+From: Lasse <lasse@local>
+Date: Tue, 1 Dec 2026 17:27:35 +0000
+Subject: [PATCH 42/72] rows: batched moe_route_win + bounded 16-slot scratch
+ in rows_moe_grouped
+
+---
+ src/core/glm_fast_path.cu | 25 ++++++----
+ src/core/glm_memory.hpp   | 10 ++++
+ src/core/glm_model.cu     |  2 +-
+ src/core/glm_rows.cu      | 98 ++++++++++++++++++++++++++++++++-------
+ 4 files changed, 108 insertions(+), 27 deletions(-)
+
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index 9827561f..ae6634a5 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -1318,15 +1318,15 @@ bool Glm5Model::fast_setup(std::string& err) {
+         // answer slots, the grouping) is the verify window's, its rows a window's tokens (win_alloc).  Both before the
+         // pool takes the card.
+         if (glmfast::group_experts_on() && rows_ != nullptr) {
+-            // (MAYA_GLM_MULTI_MTP: a group's verify windows take more rows than it has conversations - the rows past
+-            // the conversations' own name earlier rows' slots, and group only while every expert is in VRAM)
++            const bool win_route = glmfast::rows_win_route_on();
+             const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
+-            const int R = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
+-            const int RT = std::max(R, mm);
++            const int R_base = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
++            const int RT = std::max(R_base, mm);
++            const int R = win_route ? std::min<int>(gf::kMaxMvNt, std::max(R_base, mm)) : R_base;
+             if (R >= 2) {
+-                const size_t extra = (size_t) (R - 1) * 8 * sstride;
++                const size_t extra = win_route ? 0 : (size_t) (R_base - 1) * 8 * sstride;
+                 std::vector<unsigned long long> sp((size_t) RT * 8);
+-                if (cudaMalloc(&F->rows_scratch, extra) != cudaSuccess ||
++                if ((extra > 0 && cudaMalloc(&F->rows_scratch, extra) != cudaSuccess) ||
+                     cudaMalloc((void**) &F->rows_scr, sp.size() * sizeof(unsigned long long)) != cudaSuccess) {
+                     cudaGetLastError();
+                     err = "glm fast: the grouped rows' scratch slots (" + std::to_string(extra >> 20) +
+@@ -1334,8 +1334,12 @@ bool Glm5Model::fast_setup(std::string& err) {
+                     return false;
+                 }
+                 for (size_t i = 0; i < sp.size(); ++i) {
+-                    const size_t j = i % ((size_t) R * 8);
+-                    sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride : F->rows_scratch + (j - 8) * sstride);
++                    if (extra == 0) {
++                        sp[i] = (unsigned long long) (F->scratch + (i % 16u) * sstride);
++                    } else {
++                        const size_t j = i % ((size_t) R_base * 8);
++                        sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride : F->rows_scratch + (j - 8) * sstride);
++                    }
+                 }
+                 cudaMemcpy(F->rows_scr, sp.data(), sp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+                 F->scratch_bytes += extra;
+@@ -1347,8 +1351,9 @@ bool Glm5Model::fast_setup(std::string& err) {
+                 cpu_win_alloc(F, g, exl3_);   // the merged CPU lane's rows (win_cpu_merged)
+                 F->rows_group = R;
+                 F->rows_scr_rows = RT;
+-                std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (MAYA_GLM_GROUP_EXPERTS): up to %d rows, "
+-                             "%.0f MB of scratch slots and %.0f MB of route state\n", dev_, R, (double) extra / 1e6,
++                std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (MAYA_GLM_GROUP_EXPERTS%s): up to %d rows, "
++                             "%.0f MB of scratch slots and %.0f MB of route state\n", dev_,
++                             win_route ? "+win_route" : "", R, (double) extra / 1e6,
+                              (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
+             }
+         }
+diff --git a/src/core/glm_memory.hpp b/src/core/glm_memory.hpp
+index 8b0ac2c5..4cf6f1d6 100644
+--- a/src/core/glm_memory.hpp
++++ b/src/core/glm_memory.hpp
+@@ -55,6 +55,16 @@ inline bool skip_empty_on() {
+     }();
+     return on;
+ }
++// MAYA_GLM_ROWS_WIN_ROUTE: bounded 16-slot scratch + batched moe_route_win / moe_fetch_win in rows_moe_grouped
++inline bool rows_win_route_on() {
++    static const bool on = [] {
++        if (const char* v = std::getenv("MAYA_GLM_ROWS_WIN_ROUTE")) return std::atoi(v) != 0;
++        const char* rr = std::getenv("MAYA_GLM_RAM_RESIDENT");
++        const char* rf = std::getenv("MAYA_GLM_WIN_ROUTE_FUSED");
++        return (rr != nullptr && std::atoi(rr) != 0) && (rf == nullptr || std::atoi(rf) != 0);
++    }();
++    return on;
++}
+ 
+ // All inputs are bytes. On an APU the GPU pool and pinned host allocations spend
+ // the same physical memory; the runtime's GTT/carve-out size is not free RAM.
+diff --git a/src/core/glm_model.cu b/src/core/glm_model.cu
+index b7ed2ba5..fee3a8b1 100644
+--- a/src/core/glm_model.cu
++++ b/src/core/glm_model.cu
+@@ -3665,7 +3665,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
+     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
+     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
+         !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
+-        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
++        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one || multi_mtp_setting() > 0)) {   // any split: the speculative decode, 2+ parts
+         if (!load_mtp(gfs, err)) return false;
+         if (mtp_il_ >= 0) lt_ = l1_ + 1;
+         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, MAYA_GLM_MULTI_MTP)
+diff --git a/src/core/glm_rows.cu b/src/core/glm_rows.cu
+index 2011e926..c3304460 100644
+--- a/src/core/glm_rows.cu
++++ b/src/core/glm_rows.cu
+@@ -32,6 +32,7 @@
+ #include "maya/core/mtp_rows.hpp"
+ #include "maya/kernels/exl3.hpp"
+ #include "maya/kernels/sampler.hpp"
++#include "maya/core/glm_req_knobs.hpp"
+ 
+ #include "ggml.h"
+ 
+@@ -701,9 +702,11 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
+     const auto& Ly = F->L[(size_t) il];
+     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared, K = g.n_exp_used;
+     if (n < 2) return false;
+-    const bool wide = n > F->rows_group && n <= F->rows_scr_rows && F->all_in_vram;   // (MAYA_GLM_MULTI_MTP)
+-    if ((n > F->rows_group && !wide) || F->rows_scr == nullptr || W.mplan_ptr == nullptr || W.tmax < n ||
+-        (Ly.exl3 && (W.wh == nullptr || !x3::several_ok()))) {
++    const bool win_route = glmfast::rows_win_route_on() && F->ram_resident && Ly.exl3 && x3::several_ok() &&
++                           g.arch != GlmArch::GlmDsa && n <= 16 && W.scr != nullptr;
++    const bool wide = n > F->rows_group && n <= F->rows_scr_rows && (F->all_in_vram || win_route);
++    if ((n > F->rows_group && !wide) || (!win_route && F->rows_scratch == nullptr) || F->rows_scr == nullptr ||
++        W.mplan_ptr == nullptr || W.tmax < n || (Ly.exl3 && (W.wh == nullptr || !x3::several_ok()))) {
+         static std::atomic<bool> told{false};   // (a run with the setting on that never groups should say so; both
+         if (!told.exchange(true)) {            //  parts' threads get here)
+             std::fprintf(stderr, "glm rows: CUDA%d a group of %d rows runs its experts row by row (grouping set up for "
+@@ -735,19 +738,82 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
+         }
+         return m;
+     };
+-    const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
+-    for (int i = 0; i < n; ++i) {
+-        const gf::MoeDev m = row_dev(i);
+-        const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
+-                          row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
+-        fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
+-        ++F->expected;
+-        if (empty) continue;
+-        if (skip_empty) {
+-            gf::moe_wait_fetch(m, E, K, Ly.blob, s);
+-        } else {
+-            gf::moe_wait(m, E, s);
+-            gf::moe_fetch(m, K, Ly.blob, s);
++    if (win_route) {
++        const int keep = il == mtp_il_ ? 8 : glmfast::trunk_skip_from(il);
++        static const int promote_min_start = [] {
++            const char* v = getenv("MAYA_GLM_PROMOTE_MIN");
++            return v ? std::max(0, std::atoi(v)) : 0;
++        }();
++        const int promote_min = glmknob::get(glmknob::PromoteMin, promote_min_start);
++        static const bool all_cpu_env = [] {
++            const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
++            return v == nullptr || std::atoi(v) != 0;
++        }();
++        static const int win_allcpu_max_t = [] {
++            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
++            return v != nullptr ? std::atoi(v) : 0;
++        }();
++        unsigned long long win_plan = F->cpu_plan;
++        if (F->cpu_plan != 0ull &&
++            ((all_cpu_env && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) ||
++             (win_allcpu_max_t > 0 && n <= win_allcpu_max_t))) {
++            win_plan = 0ull;
++            for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
++        }
++        const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
++        int* const scr_eid = (int*) (W.scr + 16);
++        gf::MoeRouteWin rw;
++        rw.logits = S->rlog;
++        rw.bias = Ly.router_bias;
++        rw.n_expert = g.n_expert;
++        rw.k = K;
++        rw.w_scale = g.w_scale;
++        rw.norm_w = g.norm_w != 0;
++        rw.layer = il;
++        rw.x = S->x;
++        rw.n_embd = E;
++        rw.md = md;
++        rw.mplan_ptr = W.mplan_ptr;
++        rw.mplan_w = W.mplan_w;
++        rw.mplan_id = W.mplan_id;
++        rw.mfetch = W.mfetch;
++        rw.mcpu_flag = W.mcpu_flag;
++        rw.cpu_seq_w = W.cpu_seq_w;
++        rw.sh_gate = S->sh_g;
++        rw.sh_up = S->sh_u;
++        rw.sh_limit = g.swiglu_shexp;
++        rw.n_ff_sh = Ly.sh_down.q != nullptr ? FFs : 0;
++        rw.sh_hq = W.sh_hq;
++        rw.sh_hq_stride = W.sh_hq_s;
++        rw.skip_from = keep;
++        rw.cpu_plan = lane ? win_plan : 0ull;
++        rw.promote_min = promote_min;
++        rw.scr_used = W.scr;
++        rw.scr_eid = scr_eid;
++        rw.reset_scr = true;
++        rw.t0 = 0;
++        rw.T = n;
++        rw.parx_done = W.scr + 12;
++        gf::moe_route_win(rw, s);
++        F->expected += n;
++        if (!empty && !win_all_cpu_now) {
++            gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, s);
++        }
++    } else {
++        const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
++        for (int i = 0; i < n; ++i) {
++            const gf::MoeDev m = row_dev(i);
++            const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
++                              row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
++            fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
++            ++F->expected;
++            if (empty) continue;
++            if (skip_empty) {
++                gf::moe_wait_fetch(m, E, K, Ly.blob, s);
++            } else {
++                gf::moe_wait(m, E, s);
++                gf::moe_fetch(m, K, Ly.blob, s);
++            }
+         }
+     }
+     const float* sh_out = nullptr;
+-- 
+2.56.1
+

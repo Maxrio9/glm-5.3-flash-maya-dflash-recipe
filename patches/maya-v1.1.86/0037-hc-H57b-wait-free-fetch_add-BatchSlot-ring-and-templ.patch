@@ -1,7 +1,7 @@
 From be707fe5098815210e99384909154dde8d4ffa4e Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 08:41:18 +0000
-Subject: [PATCH 37/39] hc: H57b wait-free fetch_add BatchSlot ring and
+Subject: [PATCH 37/72] hc: H57b wait-free fetch_add BatchSlot ring and
  template Workers::run
 
 ---

@@ -1,7 +1,7 @@
 From ad2898bf03b6874704f8d8de23fcf878789baef3 Mon Sep 17 00:00:00 2001
 From: Lasse <lasse@local>
 Date: Tue, 1 Dec 2026 04:53:10 +0000
-Subject: [PATCH 28/39] hc: H48a 1-warp/row BF16 GEMV for single-column
+Subject: [PATCH 28/72] hc: H48a 1-warp/row BF16 GEMV for single-column
  small-row projections
 
 ---

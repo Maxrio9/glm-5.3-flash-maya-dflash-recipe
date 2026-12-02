@@ -1,0 +1,6 @@
+CONCUR c   reqs   agg_tok/s  stream_tok/s  ttft_p50  ttft_p95  errs
+1             4       84.46         99.57      0.24      0.85     0
+2             4      141.07         87.73      0.04      0.05     0
+4             8      144.82         51.89      0.17      0.69     0
+8            16      158.08         27.89      0.25      1.09     0
+[post] GPU0=(57, 361.69 W, 2775 MHz, 13365 MHz, 96820 MiB) MemAvail=27884MiB
